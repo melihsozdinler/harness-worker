@@ -214,6 +214,94 @@ class HarnessTest(unittest.TestCase):
         self.cli(h.cmd_remember, "Testler vitest ile yazılır")
         self.assertNotIn("delta", self.prompt("README.md dosyasına kurulum adımlarını anlatan bir bölüm ekle"))
 
+    def raw_prompt(self, text):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            h.cmd_prompt(dict(self.ev, prompt=text))
+        return json.loads(buf.getvalue()) if buf.getvalue().strip() else {}
+
+    def stop(self):
+        with redirect_stdout(io.StringIO()):
+            h.cmd_stop(self.ev)
+
+    def write(self, rel, text):
+        p = os.path.join(self.root, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as fh:
+            fh.write(text)
+
+    def test_strict_mode_blocks_locally_in_user_language_and_can_be_forced(self):
+        run(h.cmd_session, self.ev)
+        self.cli(h.cmd_config, ["strict", "on"])
+        out = self.raw_prompt("bunu düzelt")
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("istek gönderilmedi", out["reason"])
+        self.assertIn("src/", out["reason"])
+        self.assertIn("not sent", self.raw_prompt("make it better")["reason"])
+        forced = self.raw_prompt("bunu düzelt !!")
+        self.assertNotIn("decision", forced)
+        self.assertNotIn("CLARIFY", json.dumps(forced))
+        clear = self.raw_prompt("src/auth/login_service.py içindeki validate_token fonksiyonuna süre kontrolü ekle")
+        self.assertNotIn("decision", clear)
+
+    def test_threshold_is_configurable_per_project(self):
+        run(h.cmd_session, self.ev)
+        self.assertIn("CLARIFY", self.prompt("performansı iyileştir"))
+        self.cli(h.cmd_config, ["threshold", "9"])
+        self.assertNotIn("CLARIFY", self.prompt("performansı iyileştir"))
+
+    def test_impact_lists_tests_and_dependents(self):
+        self.write("src/billing/invoice.py", "def total():\n    pass\n")
+        self.write("src/billing/report.py", "from billing.invoice import total\n")
+        self.write("src/api/handlers.py", "import billing.invoice\n")
+        self.write("tests/test_invoice.py", "from billing import invoice\n")
+        run(h.cmd_session, self.ev)
+        out = self.prompt("invoice hesaplamasında KDV oranını yüzde yirmiye çıkar lütfen")
+        line = [l for l in out.splitlines() if l.startswith("impact:")][0]
+        self.assertIn("tests/test_invoice.py", out)  # already listed as relevant, not repeated
+        self.assertIn("src/billing/report.py", line)
+        self.assertIn("src/api/handlers.py", line)
+        self.assertNotIn("login_service", line)
+
+    def test_stop_absorbs_own_edits_and_refreshes_docs(self):
+        self.docs()
+        run(h.cmd_session, self.ev)
+        specific = "README.md dosyasına kurulum adımlarını anlatan bir bölüm ekle"
+        self.prompt(specific)
+        self.write("src/billing/refund.py", "def refund_order():\n    pass\n")  # the turn's own edit
+        self.stop()
+        self.assertNotIn("delta", self.prompt(specific))
+        with open(os.path.join(self.root, h.DOCS_DIR, "overview.md")) as fh:
+            self.assertIn("refund_order", fh.read())
+
+    def test_stop_does_not_create_docs_uninvited(self):
+        run(h.cmd_session, self.ev)
+        self.prompt("README.md dosyasına kurulum adımlarını anlatan bir bölüm ekle")
+        self.stop()
+        self.assertFalse(os.path.exists(os.path.join(self.root, h.DOCS_DIR)))
+
+    def test_handoff_reaches_the_next_session_only(self):
+        run(h.cmd_session, self.ev)
+        self.prompt("src/billing/invoice.py içine iade desteği ekle, tutar negatif olamaz")
+        self.write("src/billing/refund.py", "x")
+        self.stop()
+        resumed = run(h.cmd_session, dict(self.ev, source="resume"))
+        self.assertNotIn("previous session", resumed)
+        fresh = run(h.cmd_session, dict(self.ev, session_id="another", source="startup"))
+        self.assertIn("previous session", fresh)
+        self.assertIn("src/billing/refund.py", fresh)
+        self.assertIn("iade desteği", fresh)
+
+    def test_stats_reports_verdicts_and_alias_candidates(self):
+        run(h.cmd_session, self.ev)
+        self.prompt("ödeme ekranında bir şeyler ters gidiyor")
+        self.prompt("ödeme adımında zaman aşımı olunca kullanıcıya anlaşılır hata göster")
+        self.prompt("src/auth/login_service.py içindeki validate_token fonksiyonuna süre kontrolü ekle")
+        out = self.cli(h.cmd_stats)
+        self.assertIn("3 prompts evaluated", out)
+        self.assertIn("clarify", out)
+        self.assertIn("odeme×2", out)
+
     def test_example_cases_all_hold(self):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(h.cmd_prove(os.path.join(HERE, "..", "examples", "cases.json")), 0)

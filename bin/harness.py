@@ -11,6 +11,9 @@ Runs entirely locally (zero model tokens) and injects only what the model needs:
               modules split further, only stale parts rewritten (--check = report only)
   remember -> stores a project decision; alias -> maps a user term to code names
   memory   -> lists project memory (--prune drops stale entries); forget <id>
+  stop     -> after each turn: absorbs the turn's edits, records a handoff for the
+              next session, refreshes stale doc parts
+  stats    -> local usage report; config -> per-project settings (strict, threshold…)
   check    -> verdict for one prompt against the current project (exit 1 = clarify)
   prove    -> runs the right/wrong example prompts in examples/cases.json
 
@@ -190,6 +193,12 @@ def layout(files, max_lines=16):
         del cur[k]
         cur.update(kids)
     return [(k, len(v)) for k, v in sorted(cur.items(), key=lambda kv: -len(kv[1]))]
+
+
+def short(text, n):
+    """Single-line clip for values that sit inside one injected line."""
+    text = " ".join(text.split())
+    return text if len(text) <= n else text[: n - 1].rstrip() + "…"
 
 
 def build_map(root, files):
@@ -579,10 +588,10 @@ def cmd_docs(root, check=False, quiet=False):
     return 0
 
 
-def docs_line(root, files):
+def docs_line(root, files, autodocs=False):
     """One line for the session map: where the docs are, or what is missing."""
     gaps = doc_gaps(root, files)
-    if os.environ.get("HARNESS_AUTODOCS") and (gaps["stale"] or gaps["readme"]):
+    if autodocs and (gaps["stale"] or gaps["readme"]):
         cmd_docs(root, quiet=True)
         gaps = doc_gaps(root, list_files(root))
     bits = []
@@ -735,7 +744,7 @@ def cmd_forget(root, ident):
     return 0
 
 
-def analyze(prompt, files, mem=()):
+def analyze(prompt, files, mem=(), threshold=3):
     """Single source of truth for the per-prompt verdict."""
     if not prompt.strip() or prompt.lstrip().startswith(("/", "!", "#")) or ACK.match(prompt):
         return {"verdict": "skip", "hits": [], "reasons": [], "score": 0, "recall": [],
@@ -744,21 +753,23 @@ def analyze(prompt, files, mem=()):
     hits = relevant(prompt, files, [e for e in live if e["type"] == "alias"])
     score, reasons = ambiguity(prompt, hits)
     recalled = recall(prompt, hits, [e for e in live if e["type"] == "decision"])
-    verdict = "clarify" if score >= 3 else "pass"
+    verdict = "clarify" if score >= threshold else "pass"
     if verdict == "clarify" and recalled:
         verdict = "recall"  # a recorded decision may already answer the question
     return {"verdict": verdict, "hits": hits, "reasons": reasons, "score": score,
             "recall": recalled, "ungrounded": not hits and not ANCHOR.search(prompt)}
 
 
-def injection(a, doc_parts=()):
+def injection(a, doc_parts=(), impact=""):
     parts = []
     if a["hits"]:
         parts.append("relevant (by path): " + ", ".join(a["hits"]))
     if doc_parts:
         parts.append("docs: " + ", ".join("%s/%s" % (DOCS_DIR, d) for d in doc_parts))
+    if impact:
+        parts.append(impact)
     if a["recall"]:
-        parts.append("decisions on record: " + " | ".join(clip(d["text"], 160) for d in a["recall"]))
+        parts.append("decisions on record: " + " | ".join(short(d["text"], 160) for d in a["recall"]))
     if a["verdict"] == "recall":
         parts.append("This request alone is ambiguous (%s). If a decision above settles it, say "
                      "which one you applied and proceed; otherwise ask the user in their language."
@@ -781,6 +792,280 @@ def est_tokens(text):
     return (len(text) + 3) // 4
 
 
+# ------------------------------------------------------------------- config
+DEFAULTS = {"strict": False, "threshold": 3, "autodocs": False, "impact": True, "handoff": True}
+
+
+def config(root):
+    """Per-project settings from .harness/config.json; env vars win."""
+    cfg = dict(DEFAULTS)
+    cfg.update({k: v for k, v in load(os.path.join(root, ".harness", "config.json")).items()
+                if k in DEFAULTS})
+    for key, env in (("strict", "HARNESS_STRICT"), ("autodocs", "HARNESS_AUTODOCS")):
+        if os.environ.get(env):
+            cfg[key] = os.environ[env] != "0"
+    return cfg
+
+
+def cmd_config(root, args):
+    path = os.path.join(root, ".harness", "config.json")
+    if len(args) == 2 and args[0] in DEFAULTS:
+        key, raw = args
+        value = int(raw) if isinstance(DEFAULTS[key], int) and not isinstance(DEFAULTS[key], bool) \
+            else raw.lower() in ("1", "true", "on", "yes", "evet", "aç", "ac")
+        cur = load(path)
+        cur[key] = value
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        save(path, cur)
+    elif args:
+        print("usage: harness config [%s <value>]" % "|".join(DEFAULTS), file=sys.stderr)
+        return 2
+    for k, v in sorted(config(root).items()):
+        print("%-9s %s" % (k, str(v).lower() if isinstance(v, bool) else v))
+    return 0
+
+
+# ------------------------------------------------------------------- impact
+CODE_EXT = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".svelte", ".vue", ".go", ".rs",
+            ".kt", ".swift", ".java", ".rb", ".php", ".cs", ".dart")
+IMPORT_Q = re.compile(r"(?:\bimport\b|\bfrom\b|\brequire\b|\binclude\b|\buse\b)[^\n'\"]{0,200}['\"]"
+                      r"([^'\"\n]{1,200})['\"]")
+IMPORT_D = re.compile(r"^\s*(?:from|import|use)\s+([.\w:]+)", re.M)
+TEST_RE = re.compile(r"(^|[./_-])(tests?|specs?|e2e|__tests__)([./_-]|$)")
+
+
+def strip_code_ext(name):
+    changed = True
+    while changed:
+        changed = False
+        for ext in CODE_EXT:
+            if name.endswith(ext) and len(name) > len(ext):
+                name, changed = name[: -len(ext)], True
+    return name
+
+
+def stem(path):
+    """Name other files import this one by: 'src/state/exporter.ts' -> 'exporter',
+    'src/platform/index.ts' -> 'platform'."""
+    parts = path.split("/")
+    base = strip_code_ext(parts[-1])
+    if base in ("index", "mod", "__init__") and len(parts) > 1:
+        return parts[-2]
+    return base
+
+
+def is_test(path):
+    return bool(TEST_RE.search(path.lower()))
+
+
+def test_target(path):
+    """'exporter.test.ts' / 'test_exporter.py' / 'ExporterTests.swift' -> 'exporter'."""
+    base = strip_code_ext(os.path.basename(path))
+    base = re.sub(r"(?i)([._-]?(test|spec)s?)$", "", base)
+    return re.sub(r"(?i)^(test|spec)[._-]", "", base).lower()
+
+
+def import_tails(text):
+    tails = set()
+    for spec in IMPORT_Q.findall(text):
+        comp = [c for c in spec.split("/") if c and c not in (".", "..")]
+        if comp:
+            name = strip_code_ext(comp[-1])
+            tails.add(comp[-2] if name == "index" and len(comp) > 1 else name)
+    for spec in IMPORT_D.findall(text):
+        comp = [c for c in re.split(r"[.:]+", spec) if c]
+        if comp:
+            tails.add(comp[-1])
+    return sorted(tails)
+
+
+def deps_path(root):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    return os.path.join(STATE_DIR, hashlib.sha1(root.encode()).hexdigest()[:12] + "-deps.json")
+
+
+def build_deps(root, files):
+    """{file: names it imports}. Cached per file by size+mtime, so a prompt only
+    pays for files that changed. Reads the first 16KB (imports sit at the top)."""
+    cache = load(deps_path(root))
+    out, dirty = {}, False
+    for f in files:
+        if not f.endswith(CODE_EXT):
+            continue
+        try:
+            st = os.stat(os.path.join(root, f))
+        except OSError:
+            continue
+        key = "%d:%d" % (st.st_size, int(st.st_mtime))
+        hit = cache.get(f)
+        if hit and hit[0] == key:
+            out[f] = hit
+            continue
+        try:
+            with open(os.path.join(root, f), errors="ignore") as fh:
+                out[f] = [key, import_tails(fh.read(16384))]
+        except OSError:
+            continue
+        dirty = True
+    if dirty or len(out) != len(cache):
+        save(deps_path(root), out)
+    return {f: v[1] for f, v in out.items()}
+
+
+def impact_line(root, files, hits):
+    """Tests and dependents of the files a request points at — what else moves
+    when they change. Name-based, so two files with the same name are conflated."""
+    targets = [h for h in hits if h.endswith(CODE_EXT) and not is_test(h)][:2]
+    if not targets:
+        return ""
+    deps = build_deps(root, files)
+    bits, shown = [], set(hits)
+    for h in targets:
+        name = stem(h)
+        tests = [f for f in files if is_test(f) and test_target(f) == name.lower() and f not in shown]
+        users = [f for f, tails in deps.items() if name in tails and f != h and not is_test(f)
+                 and f not in shown]
+        part = []
+        if tests:
+            part.append("tests " + ", ".join(tests[:2]))
+        if users:
+            part.append("used by " + ", ".join(users[:4]) + (" +%d" % (len(users) - 4) if len(users) > 4 else ""))
+        if part:
+            bits.append("%s → %s" % (os.path.basename(h), "; ".join(part)))
+            shown.update(tests[:2] + users[:4])
+    return "impact: " + " | ".join(bits) if bits else ""
+
+
+# -------------------------------------------------------------- strict mode
+REASON_TR = {
+    "very short": "çok kısa",
+    "refers to 'this/that' without naming a target": "'bunu/şunu' diyor ama hedef belirtilmemiş",
+    "goal verb has no measurable outcome": "ölçülebilir bir sonuç tarif edilmemiş",
+    "no file, symbol or module identified": "dosya, sembol ya da modül belirtilmemiş",
+    "nothing ties it to the project or to a done-criterion": "projeye ya da bir bitiş ölçütüne bağlanmıyor",
+}
+TR_CHARS = re.compile(r"[çğıöşüÇĞİÖŞÜ]")
+TR_WORDS = re.compile(r"\b(bunu|sunu|ekle|duzelt|icin|bir|yap|olsun|nasil|degil|ile|gibi|daha|"
+                      r"hata|yok|lutfen|nedir|neden)\b")
+
+
+def is_turkish(text):
+    return bool(TR_CHARS.search(text) or TR_WORDS.search(fold(text)))
+
+
+def block_message(prompt, a, files):
+    """Shown to the user instead of sending the prompt: costs no model tokens."""
+    mods = ", ".join(k for k, _ in layout(files, 6) if k != "./")
+    if is_turkish(prompt):
+        return ("harness: istek gönderilmedi, çünkü belirsiz (%s).\n"
+                "Şunları ekleyip yeniden gönderin: neyin değişeceği (dosya, modül ya da özellik) ve "
+                "beklenen sonuç.\nProjedeki bölümler: %s\n"
+                "Olduğu gibi göndermek için isteğin sonuna !! ekleyin."
+                % ("; ".join(REASON_TR.get(r, r) for r in a["reasons"]), mods))
+    return ("harness: the request was not sent because it is ambiguous (%s).\n"
+            "Add what should change (file, module or feature) and the expected result, then resend.\n"
+            "Project areas: %s\nTo send it as is, end the request with !!"
+            % ("; ".join(a["reasons"]), mods))
+
+
+# -------------------------------------------------------------------- stats
+def root_key(root):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    return os.path.join(STATE_DIR, hashlib.sha1(root.encode()).hexdigest()[:12])
+
+
+def log_event(root, verdict, tok, a, prompt):
+    """Local-only usage log. Stores the verdict and cost; for requests the harness
+    could not ground it also keeps up to 8 words, to suggest aliases later."""
+    rec = {"ts": int(time.time()), "v": verdict, "tok": tok}
+    if a.get("ungrounded") or verdict in ("clarify", "blocked"):
+        rec["terms"] = sorted(tokens(prompt))[:8]
+    path = root_key(root) + "-log.jsonl"
+    try:
+        if os.path.exists(path) and os.path.getsize(path) > 400000:
+            with open(path) as fh:
+                keep = fh.readlines()
+            with open(path, "w") as fh:
+                fh.writelines(keep[len(keep) // 2:])
+        with open(path, "a") as fh:
+            fh.write(json.dumps(rec) + "\n")
+    except OSError:
+        pass
+
+
+def cmd_stats(root):
+    recs = []
+    try:
+        with open(root_key(root) + "-log.jsonl") as fh:
+            for line in fh:
+                try:
+                    recs.append(json.loads(line))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    if not recs:
+        print("no prompts recorded for this project yet")
+        return 0
+    n = len(recs)
+    by = {}
+    for r in recs:
+        by[r["v"]] = by.get(r["v"], 0) + 1
+    tok = sum(r.get("tok", 0) for r in recs)
+    print("%d prompts evaluated since %s" % (n, time.strftime("%Y-%m-%d", time.localtime(recs[0]["ts"]))))
+    for v in ("pass", "clarify", "recall", "blocked"):
+        if by.get(v):
+            print("  %-8s %4d  (%d%%)" % (v, by[v], round(100 * by[v] / n)))
+    print("injected: ~%d tokens total, ~%d per prompt" % (tok, tok // n))
+    if by.get("blocked"):
+        print("blocked prompts never reached the model: %d round-trips saved" % by["blocked"])
+    aliases = [e["key"] for e in load_memory(root) if e["type"] == "alias"]
+    counts = {}
+    for r in recs:
+        for t in r.get("terms", []):
+            if len(t) >= 4 and not any(t.startswith(k.split()[0]) for k in aliases):
+                counts[t] = counts.get(t, 0) + 1
+    top = [(t, c) for t, c in sorted(counts.items(), key=lambda kv: -kv[1]) if c >= 2][:8]
+    if top:
+        print("words that keep missing the code (alias candidates): "
+              + ", ".join("%s×%d" % tc for tc in top))
+    return 0
+
+
+# ------------------------------------------------------------------ handoff
+def handoff_line(root):
+    """One line about the previous session in this project, for a fresh session."""
+    d = load(root_key(root) + "-handoff.json")
+    age = time.time() - d.get("ts", 0)
+    if not d or age > 7 * 86400:
+        return ""
+    touched = [f for f in d.get("touched", []) if os.path.exists(os.path.join(root, f))]
+    if not touched and not d.get("last"):
+        return ""
+    when = "%dh ago" % (age // 3600) if age < 86400 else "%dd ago" % (age // 86400)
+    if age < 3600:
+        when = "%dm ago" % max(1, age // 60)
+    bits = []
+    if touched:
+        bits.append("changed " + ", ".join(touched[-6:]) + (" +%d" % (len(touched) - 6) if len(touched) > 6 else ""))
+    if d.get("last"):
+        bits.append("last request: \"%s\"" % d["last"])
+    return "previous session (%s): %s" % (when, "; ".join(bits))
+
+
+def diff_snap(old, snap):
+    added = [f for f in snap if f not in old]
+    gone = [f for f in old if f not in snap]
+    changed = [f for f in snap if f in old and old[f] != snap[f]]
+    return added, changed, gone
+
+
+def merge_touched(touched, new):
+    out = [f for f in touched if f not in new] + list(new)
+    return out[-40:]
+
+
+# -------------------------------------------------------------------- hooks
 def read_event():
     try:
         raw = sys.stdin.read() if not sys.stdin.isatty() else ""
@@ -796,13 +1081,25 @@ def emit(event, text):
 
 def cmd_session(ev):
     root = ev.get("cwd") or os.getcwd()
+    cfg = config(root)
     files = list_files(root)
     fp, snap = fingerprint(root, files)
     sp = state_path(root, ev.get("session_id"))
-    save(sp, {"fp": fp, "snap": snap, "turn": 0})
+    old = load(sp)  # non-empty on resume and after compaction
+    save(sp, {"fp": fp, "snap": snap, "turn": old.get("turn", 0),
+              "touched": old.get("touched", []), "last": old.get("last", "")})
     prune_state()
-    dl = docs_line(root, files)
-    emit("SessionStart", PROTOCOL + "\n\n" + build_map(root, files) + ("\n" + dl if dl else ""))
+    if cfg["impact"]:
+        build_deps(root, files)  # warm the import index so prompts stay fast
+    lines = [PROTOCOL, "", build_map(root, files)]
+    dl = docs_line(root, files, cfg["autodocs"])
+    if dl:
+        lines.append(dl)
+    if cfg["handoff"] and not old and ev.get("source", "startup") in ("startup", "clear"):
+        ho = handoff_line(root)
+        if ho:
+            lines.append(ho)
+    emit("SessionStart", "\n".join(lines))
 
 
 def cmd_prompt(ev):
@@ -812,19 +1109,19 @@ def cmd_prompt(ev):
     if prompt.lstrip().startswith(("/", "!", "#")) or ACK.match(prompt):
         return  # commands and confirmations cost nothing
     root = ev.get("cwd") or os.getcwd()
+    cfg = config(root)
     sp = state_path(root, ev.get("session_id"))
     st = load(sp)
     files = list_files(root)
     fp, snap = fingerprint(root, files)
     parts = []
+    touched = st.get("touched", [])
 
     if not st:  # hook installed mid-session: SessionStart never ran
         parts.append(PROTOCOL + "\n\n" + build_map(root, files))
     elif st.get("fp") != fp:
-        old = st.get("snap", {})
-        added = [f for f in snap if f not in old]
-        gone = [f for f in old if f not in snap]
-        changed = [f for f in snap if f in old and old[f] != snap[f]]
+        added, changed, gone = diff_snap(st.get("snap", {}), snap)
+        touched = merge_touched(touched, added + changed)
         bits = []
         for label, group in (("new", added), ("changed", changed), ("removed", gone)):
             if group:
@@ -833,57 +1130,50 @@ def cmd_prompt(ev):
         if bits:
             parts.append("project delta since last turn — " + "; ".join(bits))
 
-    a = analyze(prompt, files, load_memory(root))
-    parts += injection(a, doc_parts_for(root, a["hits"]))
-
-    save(sp, {"fp": fp, "snap": snap, "turn": 0})
-    prune_state()
-    dl = docs_line(root, files)
-    emit("SessionStart", PROTOCOL + "\n\n" + build_map(root, files) + ("\n" + dl if dl else ""))
-
-
-def cmd_prompt(ev):
-    prompt = ev.get("prompt") or ""
-    if os.environ.get("HARNESS_OFF") or not prompt.strip():
+    forced = prompt.rstrip().endswith("!!")
+    a = analyze(prompt, files, load_memory(root), cfg["threshold"])
+    if a["verdict"] == "clarify" and forced:
+        a["verdict"] = "pass"  # the user insisted; do not second-guess
+    if a["verdict"] == "clarify" and cfg["strict"]:
+        log_event(root, "blocked", 0, a, prompt)
+        print(json.dumps({"decision": "block", "reason": block_message(prompt, a, files)},
+                         ensure_ascii=False))
         return
-    if prompt.lstrip().startswith(("/", "!", "#")) or ACK.match(prompt):
-        return  # commands and confirmations cost nothing
+    parts += injection(a, doc_parts_for(root, a["hits"]),
+                       impact_line(root, files, a["hits"]) if cfg["impact"] else "")
+
+    save(sp, {"fp": fp, "snap": snap, "turn": st.get("turn", 0) + 1, "touched": touched,
+              "last": short(prompt, 120)})
+    text = "\n".join(parts)
+    if text and not text.startswith("[harness-worker]"):
+        text = "[harness-worker] " + text
+    budget = PROMPT_BUDGET + (len(PROTOCOL) + MAP_BUDGET if not st else 0)
+    text = clip(text, budget)
+    log_event(root, a["verdict"], est_tokens(text) if st else est_tokens("\n".join(parts[1:])), a, prompt)
+    emit("UserPromptSubmit", text)
+
+
+def cmd_stop(ev):
+    """After each turn: absorb the turn's own edits (so they are not reported back
+    as a 'project delta'), record the handoff, and refresh stale doc parts."""
     root = ev.get("cwd") or os.getcwd()
     sp = state_path(root, ev.get("session_id"))
     st = load(sp)
+    if not st or os.environ.get("HARNESS_OFF"):
+        return
     files = list_files(root)
     fp, snap = fingerprint(root, files)
-    parts = []
-
-    if not st:  # hook installed mid-session: SessionStart never ran
-        parts.append(PROTOCOL + "\n\n" + build_map(root, files))
-    elif st.get("fp") != fp:
-        old = st.get("snap", {})
-        added = [f for f in snap if f not in old]
-        gone = [f for f in old if f not in snap]
-        changed = [f for f in snap if f in old and old[f] != snap[f]]
-        bits = []
-        for label, group in (("new", added), ("changed", changed), ("removed", gone)):
-            if group:
-                more = " +%d" % (len(group) - 5) if len(group) > 5 else ""
-                bits.append("%s: %s%s" % (label, ", ".join(group[:5]), more))
-        if bits:
-            parts.append("project delta since last turn — " + "; ".join(bits))
-
-    a = analyze(prompt, files, load_memory(root))
-    parts += injection(a)
-    dparts = doc_parts_for(root, a["hits"])
-    if dparts:
-        parts.insert(1 if a["hits"] and parts and parts[-len(injection(a))].startswith("relevant") else len(parts),
-                     "docs: " + ", ".join("%s/%s" % (DOCS_DIR, d) for d in dparts))
-
-    save(sp, {"fp": fp, "snap": snap, "turn": st.get("turn", 0) + 1})
-    if parts:
-        text = "\n".join(parts)
-        if not text.startswith("[harness-worker]"):
-            text = "[harness-worker] " + text
-        budget = PROMPT_BUDGET + (len(PROTOCOL) + MAP_BUDGET if not st else 0)
-        emit("UserPromptSubmit", clip(text, budget))
+    touched = st.get("touched", [])
+    if st.get("fp") != fp:
+        added, changed, _ = diff_snap(st.get("snap", {}), snap)
+        touched = merge_touched(touched, added + changed)
+    st.update({"fp": fp, "snap": snap, "touched": touched})
+    save(sp, st)
+    if touched or st.get("last"):
+        save(root_key(root) + "-handoff.json",
+             {"ts": int(time.time()), "touched": touched, "last": st.get("last", "")})
+    if os.path.exists(manifest_path(root)) and doc_gaps(root, files)["stale"]:
+        cmd_docs(root, quiet=True)  # only for projects that already opted into generated docs
 
 
 def cmd_sync(root):
@@ -905,8 +1195,10 @@ def cmd_sync(root):
 
 def cmd_check(prompt, root):
     files = list_files(root)
-    a = analyze(prompt, files, load_memory(root))
-    text = "\n".join(injection(a))
+    cfg = config(root)
+    a = analyze(prompt, files, load_memory(root), cfg["threshold"])
+    impact = impact_line(root, files, a["hits"]) if cfg["impact"] else ""
+    text = "\n".join(injection(a, doc_parts_for(root, a["hits"]), impact))
     label = {"clarify": "CLARIFY — harness araya girer / interrupts",
              "recall": "RECALL — kayıtlı karar eklenir, soru koşullu / recorded decision injected",
              "pass": "PASS — doğrudan çalışır / proceeds",
@@ -916,8 +1208,12 @@ def cmd_check(prompt, root):
         print("reasons : " + "; ".join(a["reasons"]))
     if a["hits"]:
         print("relevant: " + ", ".join(a["hits"]))
+    if impact:
+        print(impact.replace("impact: ", "impact  : ", 1))
     for d in a["recall"]:
         print("memory  : [%s] %s" % (d["id"], d["text"]))
+    if a["verdict"] == "clarify" and cfg["strict"]:
+        print("strict  : this prompt would be blocked before reaching the model")
     print("cost    : ~%d tokens injected" % est_tokens(text))
     return 0 if a["verdict"] != "clarify" else 1
 
@@ -966,6 +1262,12 @@ def main():
             cmd_session(read_event())
         elif cmd == "prompt":
             cmd_prompt(read_event())
+        elif cmd == "stop":
+            cmd_stop(read_event())
+        elif cmd == "stats":
+            return cmd_stats(os.getcwd())
+        elif cmd == "config":
+            return cmd_config(os.getcwd(), sys.argv[2:])
         elif cmd == "sync":
             cmd_sync(os.path.abspath(sys.argv[2] if len(sys.argv) > 2 else os.getcwd()))
         elif cmd == "docs":
@@ -993,7 +1295,12 @@ def main():
             root = os.path.abspath(sys.argv[2] if len(sys.argv) > 2 else os.getcwd())
             print(build_map(root, list_files(root)))
         else:
-            print("usage: harness [remember "<decision>"|alias <term> <name>...|memory [--prune]|forget <id>|docs [dir] [--check]|check <prompt>|prove [cases.json]|map [dir]|sync [dir]|session|prompt]", file=sys.stderr)
+            print("usage: harness <command>\n"
+                  "  check <prompt> | prove [cases.json] | map [dir] | stats | config [key value]\n"
+                  "  docs [dir] [--check] | sync [dir]\n"
+                  "  remember \"<decision>\" [--for a,b] | alias <term> <name>... | memory [--prune] | forget <id>\n"
+                  "  session | prompt | stop   (hook entry points, read the event from stdin)",
+                  file=sys.stderr)
             return 2
     except Exception as e:  # a harness must never block the user's prompt
         print("harness-worker: %s" % e, file=sys.stderr)

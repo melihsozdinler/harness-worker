@@ -36,13 +36,67 @@ alanına, `${CLAUDE_PLUGIN_ROOT}` yerine bu klasörün tam yolunu yazarak ekleyi
 | `harness alias <terim> <kod-adı-ya-da-yol>...` | Kullanıcı terimini koddaki ada bağlar |
 | `harness memory [--prune]` | Hafızayı listeler; `--prune` bayat kayıtları siler |
 | `harness forget <id>` | Tek kaydı siler |
+| `harness stats` | Bu projedeki kullanım raporu: karar dağılımı, eklenen token, sözlük adayları |
+| `harness config [anahtar değer]` | Proje ayarlarını gösterir ya da değiştirir |
 | `harness prove` | `examples/cases.json` içindeki doğru/yanlış örnekleri çalıştırır |
 | `harness map [dizin]` | Modele gönderilen proje haritasını gösterir |
 | `harness sync [dizin]` | Protokol + haritayı `AGENTS.md` içine yazar (Codex, Cursor vb. için) |
-| `harness session` / `prompt` | Hook giriş noktaları (stdin'den olay JSON'u okur) |
+| `harness session` / `prompt` / `stop` | Hook giriş noktaları (stdin'den olay JSON'u okur) |
 
-`HARNESS_OFF=1` hook'u geçici olarak kapatır. `HARNESS_AUTODOCS=1` verilirse eksik dokümanlar
-oturum başında kendiliğinden üretilir (varsayılan: yalnızca eksik olduğu bildirilir).
+`HARNESS_OFF=1` hook'ları geçici olarak kapatır.
+
+## Ayarlar
+
+Proje başına, `.harness/config.json` içinde durur; `harness config` ile değiştirilir.
+
+| Anahtar | Varsayılan | Ne yapar |
+|---|---|---|
+| `strict` | kapalı | Belirsiz istekleri modele göndermeden yerelde engeller (`HARNESS_STRICT=1` de açar) |
+| `threshold` | 3 | Araya girme eşiği; yükseltmek harness'ı daha toleranslı yapar |
+| `impact` | açık | İlgili dosyaların testlerini ve onları kullanan dosyaları ekler |
+| `handoff` | açık | Yeni oturuma bir önceki oturumun özet satırını ekler |
+| `autodocs` | kapalı | Eksik dokümanları oturum başında kendiliğinden üretir (`HARNESS_AUTODOCS=1` de açar) |
+
+## Sıkı mod: belirsiz istek modele hiç gitmez
+
+`harness config strict on` sonrasında belirsiz bir istek gönderildiğinde hook isteği engeller ve
+nedenini kullanıcının dilinde (Türkçe ya da İngilizce) gösterir: neyin eksik olduğu, projedeki
+bölümler ve nasıl yeniden gönderileceği. Model çağrılmaz, token harcanmaz. İsteği olduğu gibi
+göndermek için sonuna `!!` eklenir. Kayıtlı bir kararla örtüşen istekler engellenmez.
+
+## Etki alanı: değişiklik başka neye dokunur
+
+Harness bir istek için dosya bulduğunda, o dosyaların testlerini ve onları import eden dosyaları
+da tek satırda ekler:
+
+```
+impact: exporter.ts → tests src/state/exporter.test.ts; used by src/ui/App.svelte
+```
+
+Import dizini dosya başına önbelleklenir; yalnızca değişen dosyalar yeniden okunur.
+
+## Tur sonu: kendi kendini güncelleyen bağlam
+
+Her turun sonunda çalışan hook üç iş yapar:
+
+- **Kendi değişikliklerini sindirir:** modelin o turda yaptığı düzenlemeler sonraki prompt'ta
+  "proje değişti" diye geri bildirilmez; yalnızca dışarıdan gelen değişiklikler bildirilir.
+- **Dokümanı taze tutar:** projede `docs/harness/` zaten varsa, değişen modülün parçası yeniden
+  yazılır. Doküman hiç üretilmemiş bir projede kendiliğinden doküman oluşturmaz.
+- **Devir kaydı tutar:** dokunulan dosyalar ve son istek kaydedilir. Aynı projede açılan yeni
+  oturum tek satırla başlar: `previous session (2h ago): changed …; last request: "…"`. Devam
+  ettirilen ya da özetlenen oturumda bu satır tekrar eklenmez; 7 günden eski kayıt kullanılmaz.
+
+## Kullanım raporu
+
+`harness stats` bu projede kaç isteğin geçtiğini, kaçında araya girildiğini ya da engellendiğini,
+toplam ve istek başına eklenen token'ı gösterir. Ayrıca dosya bulunamayan isteklerde tekrar eden
+kelimeleri sözlük adayı olarak listeler (`odeme×4` gibi): bunlar `harness alias` ile bağlanınca
+o istekler artık dosya bulur.
+
+Kayıt yalnızca bu bilgisayarda, `~/.claude/harness-worker/` altında tutulur. İstek metni
+saklanmaz; yalnızca karar, token sayısı ve dosya bulunamayan isteklerden en çok 8 kelime saklanır.
+Devir kaydı son isteğin ilk 120 karakterini içerir.
 
 ## Doküman üretimi
 
@@ -154,6 +208,22 @@ okuyan araçlar aynı kurallarla çalışır. Tekrar çalıştırıldığında y
 `performansı iyileştir` ilk seferde soru sordurur. Cevap `harness remember` ile kaydedildikten
 sonra aynı istek kayıtlı kararla birlikte gider.
 
+### 16. Belirsiz isteğe hiç token harcamamak
+Sıkı modda `bunu düzelt` modele gitmez; kullanıcı neyin eksik olduğunu anında görür ve isteği
+tamamlayıp yeniden gönderir.
+
+### 17. "Bunu değiştirirsem ne kırılır?"
+`export menüsüne docx seçeneği ekle` isteğinde harness menü bileşenini kullanan dosyayı ve
+dışa aktarma modülünün testini de gösterir; model bağımlıları aramak için tur harcamaz.
+
+### 18. Dün kaldığım yerden devam
+Yeni oturum, önceki oturumda değişen dosyaları ve son isteği bilerek başlar; "nerede kalmıştık"
+diye anlatmak gerekmez.
+
+### 19. Harness'ı projeye göre ayarlamak
+`harness stats` araya girme oranı yüksek çıkıyorsa `harness config threshold 4` ile eşik
+gevşetilir; sözlük adayları `harness alias` ile bağlanır.
+
 ## Kanıt: doğru / yanlış örnekler
 
 `harness prove`, `examples/cases.json` içindeki 33 prompt'u `examples/shop-api` örnek projesine
@@ -204,6 +274,13 @@ Plugin yüklü gerçek Claude Code oturumlarında (`claude -p --plugin-dir`) gö
 - **Ölçütsüz istek** (`performansı iyileştir`) → soru sordu; cevap gelince kararı
   `harness remember` ile kaydetti. Aynı istek yeniden verildiğinde karar eklendi.
 
+- **Sıkı mod** → `bunu düzelt` engellendi: 0 tur, 0 dolar; neden Türkçe gösterildi.
+- **Tur sonu hook'u** → model bir dosyayı düzenledikten sonra ilgili doküman parçası kendiliğinden
+  yenilendi ve devir kaydı oluştu; sonraki oturum başlangıcında "previous session" satırı geldi.
+
+Etki alanı ve kullanım kaydı eklendikten sonra Proje A'da prompt hook'u ~180 ms, tur sonu hook'u
+~150 ms, ilk oturum hook'u (import dizini kurulurken) ~300 ms sürdü.
+
 Bu deneme şu hataları ortaya çıkardı ve hepsi düzeltildi: "son" kelimesinin `package.json` ile
 eşleşmesi, uzun İngilizce cümlede "that" bağlacının yanlış alarm vermesi, ses dosyalarının dizine
 girmesi, haritanın en kalabalık dizini tek satırda bırakması, doküman özetinin dosya yerine bir alanın
@@ -223,4 +300,8 @@ yorumunu alması ve modelin genel talimatla sözlüğe hiç yazmaması.
 - Üretilen doküman iskelettir: dosya listesi, dosya başındaki ilk yorum satırı ve sembol adları
   (regex ile). Açıklayıcı metni harness yazmaz; `Notes` bölümünü model ya da siz doldurursunuz.
 - Bayatlık kontrolü dosya yolu + boyutuna bakar; boyutu değiştirmeyen bir düzenleme fark edilmez.
-- Harness modele talimat ekler, modeli engellemez; son kararı model verir.
+- Etki alanı ada göre eşleşir: aynı adı taşıyan iki dosya (`utils.ts` gibi) birbirine karışabilir.
+  Swift ve Go gibi dosya yerine modül/paket import eden dillerde "kullananlar" listesi çıkmaz.
+- Sıkı modun mesajı yalnızca Türkçe ve İngilizce; diğer dillerde İngilizce gösterilir.
+- Varsayılan modda harness modele talimat ekler, modeli engellemez; son kararı model verir.
+  Engelleme yalnızca sıkı modda ve yalnızca belirsiz isteklerde olur.
