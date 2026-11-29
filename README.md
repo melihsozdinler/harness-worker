@@ -7,8 +7,11 @@ yerelde değerlendiren bir harness aracı.
   eklenir; soru kullanıcının yazdığı dilde sorulur.
 - **Projenin tümünü hesaba katar:** oturum başında sınırlı boyutlu bir proje haritası, her
   prompt'ta o prompt'la ilgili dosya yolları ve son turdan beri değişen dosyalar eklenir.
-- **Token bütçelidir:** analiz yerelde yapılır (model çağrısı yok). Harita oturumda bir kez
-  (~250–450 token), örnek setinde prompt başına ortalama ~46 token; onaylar ve dosyası zaten belirtilmiş net prompt'lar 0 token.
+- **Hatırlar:** verdiğiniz kararlar ve "fatura → invoice" gibi terim eşleşmeleri repoda saklanır;
+  yalnızca ilgili olan eklenir, bayatlayan eklenmez.
+- **Token bütçelidir:** analiz yerelde yapılır (model çağrısı yok). Oturum başında bir kez
+  ~280–450 token (protokol + proje haritası). Prompt başına: onaylar ve dosyası belirtilmiş net
+  istekler 0, dosya ipucu ~15–50, araya girme talimatı ~105–140 token.
 
 ## Kurulum
 
@@ -29,6 +32,10 @@ alanına, `${CLAUDE_PLUGIN_ROOT}` yerine bu klasörün tam yolunu yazarak ekleyi
 |---|---|
 | `harness check "<prompt>"` | Prompt'u bulunduğun projeye göre değerlendirir (çıkış kodu 1 = netleştirme gerekir) |
 | `harness docs [dizin]` | Doküman eksiklerini bulur ve doldurur; `--check` yalnızca raporlar (çıkış kodu 1 = eksik var) |
+| `harness remember "<karar>" [--for terim1,terim2]` | Proje kararı kaydeder |
+| `harness alias <terim> <kod-adı-ya-da-yol>...` | Kullanıcı terimini koddaki ada bağlar |
+| `harness memory [--prune]` | Hafızayı listeler; `--prune` bayat kayıtları siler |
+| `harness forget <id>` | Tek kaydı siler |
 | `harness prove` | `examples/cases.json` içindeki doğru/yanlış örnekleri çalıştırır |
 | `harness map [dizin]` | Modele gönderilen proje haritasını gösterir |
 | `harness sync [dizin]` | Protokol + haritayı `AGENTS.md` içine yazar (Codex, Cursor vb. için) |
@@ -45,6 +52,7 @@ oturum başında kendiliğinden üretilir (varsayılan: yalnızca eksik olduğu 
 - **Büyük repo:** her üst dizin bir parça; 40 dosyayı aşan dizin alt dizinlerine bölünür
   (`web/pages` → `web-pages.md`). Bölünemeyen düz dizinler ve ~1500 token'ı aşan parçalar
   sayfalanır (`api-1.md`, `api-2.md`).
+- **Küçük gruplar:** 3 dosyadan az içeren dizinler tek bir `misc.md` parçasında toplanır.
 - **Artımlı:** yalnızca dosyaları değişen modülün parçası yeniden yazılır.
 - **Notlar korunur:** her parçanın `## Notes` bölümüne harness dokunmaz; model ve insanlar
   modülün neden var olduğunu, kurallarını buraya yazar.
@@ -53,6 +61,28 @@ oturum başında kendiliğinden üretilir (varsayılan: yalnızca eksik olduğu 
 Parçalar aynı zamanda token tasarrufudur: prompt bir modüle dokunuyorsa hook o modülün
 parçasını işaret eder (`docs: docs/harness/src-auth.md`), model tüm dosyaları açmak yerine
 önce onu okur.
+
+## Proje hafızası
+
+Kayıtlar repoda, `.harness/memory.jsonl` içinde durur (commit edilebilir, ekipçe paylaşılır).
+İki tür kayıt vardır:
+
+- **Sözlük (`alias`):** `harness alias fatura invoice`. Prompt'ta "faturadaki", "faturayı" geçtiğinde
+  dosya araması `invoice` için de yapılır. Hedef bir dosya yolu da olabilir. Sözlük yalnızca yerelde
+  kullanılır, modele gönderilmez: 0 token.
+- **Karar (`decision`):** `harness remember "Performans = /orders p95 süresi, hedef 200 ms"`.
+  Sonraki bir prompt bu kararla örtüşürse karar eklenir (prompt başına en çok 2 karar, her biri
+  160 karakter). Prompt tek başına belirsizse "sor" talimatı yerine "karar yetiyorsa uygula,
+  yetmiyorsa sor" talimatı gider.
+
+Kayıtları model yazar; talimat yalnızca gerektiği prompt'a eklenir. Harness bir prompt için dosya
+bulamadığında "kodu bulunca `harness alias` ile kaydet", araya girdiğinde "cevap gelince
+`harness remember` ile kaydet" der. Elle de yazabilirsiniz. Sözlük anahtarı birden çok kelime
+olabilir (`harness alias "sipariş iptali" src/orders/order.controller.ts`).
+
+**Unutma:** yalnızca artık var olmayan dosyalara bağlı kayıtlar bayat sayılır ve eklenmez. Diskten
+ise ancak `harness memory --prune` ile silinir; böylece dal değiştirmek hafızayı yok etmez. Aynı
+karar iki kez kaydedilmez, aynı terimin hedefleri birleştirilir, en çok 200 kayıt tutulur.
 
 ## Kullanım senaryoları
 
@@ -116,37 +146,80 @@ harness docs --check                     # çıkış kodu 1: doküman eksik ya d
 `harness sync` protokolü ve haritayı `AGENTS.md` içine yazar; Codex, Cursor gibi bu dosyayı
 okuyan araçlar aynı kurallarla çalışır. Tekrar çalıştırıldığında yalnızca kendi bloğunu günceller.
 
+### 14. Türkçe prompt, İngilizce kod
+`faturadaki yuvarlama sorununu … düzelt` hafıza yokken dosya bulamaz ve araya girer.
+`fatura → invoice` kaydından sonra aynı prompt `invoice.service.ts` dosyasını bulur ve geçer.
+
+### 15. Aynı soru ikinci kez sorulmaz
+`performansı iyileştir` ilk seferde soru sordurur. Cevap `harness remember` ile kaydedildikten
+sonra aynı istek kayıtlı kararla birlikte gider.
+
 ## Kanıt: doğru / yanlış örnekler
 
-`harness prove`, `examples/cases.json` içindeki 26 prompt'u `examples/shop-api` örnek projesine
+`harness prove`, `examples/cases.json` içindeki 33 prompt'u `examples/shop-api` örnek projesine
 karşı çalıştırır ve her biri için kararı, nedeni, bulunan dosyaları ve token maliyetini yazar.
 Seçme örnekler:
 
 | | Prompt | Harness | Maliyet |
 |---|---|---|---|
-| Yanlış | `bunu düzelt` | araya girer: hedef yok | ~111 tok |
-| Yanlış | `performansı iyileştir` | araya girer: ölçüt yok | ~99 tok |
-| Yanlış | `add caching` | araya girer: neye, nerede? | ~76 tok |
-| Yanlış | `ödeme kısmında bir şeyler ters gidiyor` | araya girer: belirti yok | ~96 tok |
-| Yanlış | `Sistemi genel olarak daha iyi hale getirmek istiyorum…` | araya girer: uzun ama boş | ~96 tok |
+| Yanlış | `bunu düzelt` | araya girer: hedef yok | ~140 tok |
+| Yanlış | `performansı iyileştir` | araya girer: ölçüt yok | ~128 tok |
+| Yanlış | `add caching` | araya girer: neye, nerede? | ~105 tok |
+| Yanlış | `ödeme kısmında bir şeyler ters gidiyor` | araya girer: belirti yok | ~125 tok |
+| Yanlış | `Sistemi genel olarak daha iyi hale getirmek istiyorum…` | araya girer: uzun ama boş | ~125 tok |
 | Doğru | `src/auth/token.util.ts içindeki verifyToken … 401 dönmeli` | geçer | 0 tok |
 | Doğru | `fatura oluştururken KDV … invoice ve tax tarafına bakıp düzelt` | geçer, iki billing dosyası bulunur | ~28 tok |
 | Doğru | `add rate limiting to the login endpoint: max 5 … return 429` | geçer, `login.service.ts` bulunur | ~19 tok |
 | Doğru | `payment gateway timeout'u 10 saniyeden 30 saniyeye çıkar` | geçer, `payment.gateway.ts` bulunur | ~13 tok |
-| Doğru | `fix the bug where users get logged out after 5 minutes … 24 hours` | geçer: ölçüt net | 0 tok |
+| Doğru | `fix the bug where users get logged out after 5 minutes … 24 hours` | geçer: ölçüt net; dosya bulunamadığı için sözlük hatırlatması eklenir | ~50 tok |
 | Sınır | `login çalışmıyor` | geçer, login dosyaları verilir | ~19 tok |
 | Onay | `evet devam et`, `tamam`, `/code-review` | atlanır | 0 tok |
+| Hafızasız | `faturadaki yuvarlama sorununu kuruş hassasiyetinde düzelt` | araya girer: dosya bulunamadı | ~125 tok |
+| Hafızalı | aynı prompt + `fatura → invoice` | geçer, `invoice.service.ts` bulunur | ~21 tok |
+| Hafızalı | `performansı iyileştir` + kayıtlı karar | karar eklenir, soru koşullu | ~122 tok |
+| Hafızalı | `kupon indirimini iyileştir` + silinmiş dosyaya bağlı karar | karar eklenmez, araya girer | ~128 tok |
 
 Maliyetler yaklaşıktır (karakter sayısı / 4); güncel değerler için `harness prove` çalıştırın.
 Yeni örnek eklemek için `examples/cases.json` dosyasına satır ekleyin; `python3 tests/test_harness.py`
 bu örneklerin hepsini de doğrular.
+
+## Gerçek projede deneme
+
+İki gerçek repo üzerinde (kopyalarında) denendi; aşağıda Proje A ve Proje B olarak geçiyorlar.
+
+| | Proje A (177 dosya) | Proje B (308 dosya) |
+|---|---|---|
+| Oturum hook'u | 109 ms, ~404 token | 150 ms, ~383 token |
+| Prompt hook'u | 93 ms | 105 ms |
+| `harness docs` | 14 parça | 19 parça |
+
+Plugin yüklü gerçek Claude Code oturumlarında (`claude -p --plugin-dir`) gözlenenler:
+
+- **Hedefsiz istek** (`bunu düzelt`) → model düzenleme yapmadı, Türkçe ve projeden türetilmiş
+  seçeneklerle sordu.
+- **Dosya adı verilmemiş net istek** → model önce ilgili `docs/harness` parçasını, sonra harness'ın
+  gösterdiği iki dosyayı okudu.
+- **Türkçe terim, İngilizce kod** → dosya eşleşmedi; model kodu bulduktan sonra terimi
+  `harness alias` ile kaydetti. Sonraki denemede aynı prompt dosyayı doğrudan buldu.
+- **Ölçütsüz istek** (`performansı iyileştir`) → soru sordu; cevap gelince kararı
+  `harness remember` ile kaydetti. Aynı istek yeniden verildiğinde karar eklendi.
+
+Bu deneme şu hataları ortaya çıkardı ve hepsi düzeltildi: "son" kelimesinin `package.json` ile
+eşleşmesi, uzun İngilizce cümlede "that" bağlacının yanlış alarm vermesi, ses dosyalarının dizine
+girmesi, haritanın en kalabalık dizini tek satırda bırakması, doküman özetinin dosya yerine bir alanın
+yorumunu alması ve modelin genel talimatla sözlüğe hiç yazmaması.
 
 ## Sınırlar
 
 - Belirsizlik tespiti sezgiseldir (uzunluk, işaret zamirleri, ölçütsüz fiiller, dosya/sembol
   çapası). Sözcük listeleri Türkçe ve İngilizce; diğer dillerde yalnızca yapısal sinyaller çalışır.
 - İlgili dosyalar dosya **yolu** üzerinden eşleştirilir, içerik okunmaz. `fatura` → `invoice`
-  gibi diller arası eşleşme yoktur; prompt'ta kod tarafındaki ad geçmelidir.
+  gibi diller arası eşleşme ancak sözlüğe kaydedildikten sonra çalışır.
+- Hafızaya neyin yazılacağına model karar verir; harness talimat verir ama yazmayı zorlayamaz.
+  Denemede model aynı kavram için üç ayrı sözlük kaydı açtı ve bir karara o tura özgü bir talimatı
+  da ekledi; `harness memory` ile ara sıra gözden geçirmek gerekir.
+  Karar eşleşmesi ortak sözcüğe dayanır: ilgisiz ama aynı sözcüğü taşıyan bir karar da eklenebilir.
+- Dosyaya bağlı olmayan kararlar hiç bayatlamaz; yanlışsa `harness forget <id>` ile silinir.
 - Üretilen doküman iskelettir: dosya listesi, dosya başındaki ilk yorum satırı ve sembol adları
   (regex ile). Açıklayıcı metni harness yazmaz; `Notes` bölümünü model ya da siz doldurursunuz.
 - Bayatlık kontrolü dosya yolu + boyutuna bakar; boyutu değiştirmeyen bir düzenleme fark edilmez.

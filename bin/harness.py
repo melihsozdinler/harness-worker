@@ -9,11 +9,14 @@ Runs entirely locally (zero model tokens) and injects only what the model needs:
   map      -> prints the project map (debugging)
   docs     -> finds documentation gaps and fills them: one part per module, large
               modules split further, only stale parts rewritten (--check = report only)
+  remember -> stores a project decision; alias -> maps a user term to code names
+  memory   -> lists project memory (--prune drops stale entries); forget <id>
   check    -> verdict for one prompt against the current project (exit 1 = clarify)
   prove    -> runs the right/wrong example prompts in examples/cases.json
 
 Stdlib only. Python 3.9+.
 """
+import functools
 import hashlib
 import json
 import os
@@ -31,13 +34,19 @@ TOP_K = 6                 # relevant files per prompt
 DOCS_DIR = "docs/harness" # generated documentation parts live here
 PART_MAX_FILES = 40       # a module with more files is split by sub-directory
 PART_BUDGET = 6000        # chars per part (~1500 tokens) — larger parts are paged
+MEM_FILE = ".harness/memory.jsonl"  # project memory, lives in the repo
+MEM_MAX = 200             # entries kept; oldest dropped first
+MEM_INJECT = 2            # decisions injected per prompt, each clipped to 160 chars
 GEN_START, GEN_END = "<!-- harness:gen:start -->", "<!-- harness:gen:end -->"
 
 SKIP_DIRS = {".git", "node_modules", "dist", "build", "target", ".next", ".venv", "venv",
              "__pycache__", ".idea", ".vscode", "vendor", "coverage", ".gradle", "Pods",
              ".turbo", ".cache", "out", ".terraform"}
 BINARY_EXT = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".zip", ".gz", ".jar", ".woff",
-              ".woff2", ".ttf", ".mp4", ".mov", ".lock", ".min.js", ".map", ".svg", ".bin"}
+              ".woff2", ".ttf", ".otf", ".mp4", ".mov", ".lock", ".min.js", ".map", ".svg", ".bin",
+              ".wav", ".mp3", ".m4a", ".ogg", ".aac", ".caf", ".aiff", ".flac", ".webp", ".heic",
+              ".bmp", ".tiff", ".psd", ".icns", ".car", ".tar", ".7z", ".dylib", ".so", ".a",
+              ".class", ".pyc", ".o", ".wasm", ".sqlite", ".db", ".keystore", ".p12"}
 MANIFESTS = {
     "package.json": "node", "pyproject.toml": "python", "requirements.txt": "python",
     "go.mod": "go", "Cargo.toml": "rust", "pom.xml": "java/maven", "build.gradle": "java/gradle",
@@ -98,7 +107,7 @@ def list_files(root):
         parts = f.split("/")
         if any(p in SKIP_DIRS for p in parts[:-1]):
             continue
-        if any(f.endswith(e) for e in BINARY_EXT) or f.startswith(DOCS_DIR + "/"):
+        if any(f.endswith(e) for e in BINARY_EXT) or f.startswith((DOCS_DIR + "/", ".harness/")):
             continue
         keep.append(f)
     return sorted(keep)[:MAX_FILES]
@@ -155,6 +164,34 @@ def clip(text, budget):
     return text if len(text) <= budget else text[: budget - 14].rstrip() + "\n…(truncated)"
 
 
+def layout(files, max_lines=16):
+    """Directory summary that spends its lines where the files are: the largest
+    directory is expanded one level at a time until the line budget is used."""
+    def children(prefix, group):
+        out = {}
+        for f in group:
+            rest = f[len(prefix):]
+            key = prefix + rest.split("/")[0] + "/" if "/" in rest else (prefix or "./")
+            out.setdefault(key, []).append(f)
+        return out
+
+    cur = children("", files)
+    done = set()
+    while len(cur) < max_lines:
+        cands = [k for k in cur if k not in done and k != "./"
+                 and len(cur[k]) > max(8, len(files) * 0.15)]
+        if not cands:
+            break
+        k = max(cands, key=lambda x: len(cur[x]))
+        done.add(k)
+        kids = children(k, cur[k])
+        if list(kids) == [k] or len(cur) - 1 + len(kids) > max_lines + 4:
+            continue  # only loose files, or expanding would blow the budget
+        del cur[k]
+        cur.update(kids)
+    return [(k, len(v)) for k, v in sorted(cur.items(), key=lambda kv: -len(kv[1]))]
+
+
 def build_map(root, files):
     """Compact, bounded description of the whole project."""
     name = os.path.basename(root.rstrip("/"))
@@ -166,12 +203,7 @@ def build_map(root, files):
         exts[e] = exts.get(e, 0) + 1
     top_ext = ", ".join("%s×%d" % kv for kv in sorted(exts.items(), key=lambda kv: -kv[1])[:6])
 
-    dirs = {}
-    for f in files:
-        parts = f.split("/")
-        key = "/".join(parts[:2]) + "/" if len(parts) > 2 else (parts[0] + "/" if len(parts) > 1 else ".")
-        dirs[key] = dirs.get(key, 0) + 1
-    dir_lines = ["  %s (%d)" % kv for kv in sorted(dirs.items(), key=lambda kv: -kv[1])[:18]]
+    dir_lines = ["  %s (%d)" % kv for kv in layout(files)]
 
     key_files = [f for f in files if f.count("/") <= 1 and (
         os.path.basename(f) in MANIFESTS
@@ -217,8 +249,14 @@ PROTOCOL = (
     "scope or success criterion) and the project does not settle it, ask before acting — at most "
     "3 short questions, each with concrete options derived from the project. If the project "
     "does settle it, state the assumption in one line and proceed. (4) Read narrowly: open only "
-    "the files you need, prefer search over whole-file reads."
+    "the files you need, prefer search over whole-file reads. (5) `harness` in later notes means "
+    "the CLI at `%s`." % CLI
 )
+
+
+def fold(text):
+    """Lower-case with Turkish letters folded to ASCII ('Hızlı Aç' -> 'hizli ac')."""
+    return " ".join(text.translate(TR_FOLD).lower().split())
 
 
 def tokens(text):
@@ -226,33 +264,56 @@ def tokens(text):
     out = set()
     for w in words:
         for piece in re.findall(r"[A-Z]?[a-zà-ÿğış0-9]+|[A-Z]+(?![a-z])", w) + [w]:
-            p = piece.lower().translate(TR_FOLD)
+            p = fold(piece)
             if len(p) >= 3 and p not in STOP:
                 out.add(p)
     return out
 
 
-def relevant(prompt, files):
+def relevant(prompt, files, aliases=()):
     """Rank indexed paths by overlap with the prompt. Path-only: no file reads."""
     q = tokens(prompt)
     if not q:
         return []
+    direct = []
+    fileset = set(files)
+    folded = fold(prompt)  # alias keys may be phrases, so match on text, not tokens
+    for a in aliases:  # "faturadaki" starts with alias key "fatura" -> search "invoice" too
+        if re.search(r"(?<!\w)" + re.escape(a["key"]), folded):
+            for tgt in a["targets"]:
+                if tgt in fileset:
+                    direct.append(tgt)
+                else:
+                    q = q | tokens(tgt)
     explicit = {m.strip("`") for m in re.findall(r"[\w./-]+\.\w{1,6}\b", prompt)}
     scored = []
     for f in files:
-        low = f.lower()
-        base = os.path.basename(low)
         if f in explicit or os.path.basename(f) in explicit:
             continue  # user already named it; no need to spend tokens repeating it
+        head, _, base = f.rpartition("/")
+        bt, dt = path_tokens(base), path_tokens(head)
         score = 0
         for t in q:
-            if t in base:
+            if any(same_word(t, x) for x in bt):
                 score += 3
-            elif t in low:
+            elif any(same_word(t, x) for x in dt):
                 score += 1
+        if f in direct:
+            score += 9
         if score >= 3:
             scored.append((-score, len(f), f))
-    return [f for _, _, f in sorted(scored)[:TOP_K]]
+    return [f for _, _, f in sorted(scored)[:3 if explicit else TOP_K]]
+
+
+@functools.lru_cache(maxsize=None)
+def path_tokens(part):
+    return frozenset(tokens(part))
+
+
+def same_word(a, b):
+    """Equal, or one is a prefix of the other ('panelinde' ~ 'panel', 'export' ~
+    'exporter'). Short words must match exactly, so 'son' never hits 'json'."""
+    return a == b or (len(a) >= 4 and len(b) >= 4 and (a.startswith(b) or b.startswith(a)))
 
 
 def ambiguity(prompt, hits):
@@ -267,7 +328,9 @@ def ambiguity(prompt, hits):
         reasons.append("very short")
     elif len(words) <= 9:
         score += 1
-    if DEICTIC.search(text) and not anchors:
+    d = DEICTIC.search(text)
+    # In a long sentence 'that/it/there' is usually grammar, not a missing target.
+    if d and not anchors and (len(words) <= 8 or len(re.findall(r"\w+", text[:d.start()])) < 2):
         score += 2
         reasons.append("refers to 'this/that' without naming a target")
     if VAGUE.search(text):
@@ -292,8 +355,44 @@ SYMBOL = re.compile(
     r"abstract|final|open|data|sealed|pub)\s+)*(?:def|class|function|func|fn|interface|type|"
     r"struct|enum|trait|object|module)\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)", re.M)
 EXPORTED = re.compile(r"^[ \t]*export\s+(?:const|let|var)\s+([A-Za-z_]\w*)", re.M)
-COMMENT = re.compile(r"^\s*(?:#!?|//+|/\*+|\*+|\"\"\"|\'\'\'|--|<!--)\s*(.*?)\s*(?:\*/|\"\"\"|\'\'\'|-->)?\s*$")
 README_RE = re.compile(r"(?i)^readme(\.\w+)?$")
+
+
+PREAMBLE = re.compile(r"^\s*(import\b|from\b|use\b|package\b|#include|#!|require\b|['\"]use |"
+                      r"<script|<\?|extern\b|mod\b|//\s*@|#\s*-\*-|$)")
+LINE_C = re.compile(r"^\s*(?://+[/!]?|#+|--)\s?(.*)$")
+BLOCKS = (("/*", "*/"), ('"' * 3, '"' * 3), ("'" * 3, "'" * 3))
+
+
+def lead_comment(text, markdown=False):
+    """The comment that opens a file (imports may precede it). A comment further
+    down documents one field or function, not the file, so it is ignored."""
+    lines = text.splitlines()[:40]
+    if markdown:
+        return next((l.lstrip("# ").strip()[:140] for l in lines if l.startswith("#")), "")
+    out, i = [], 0
+    while i < len(lines) and PREAMBLE.match(lines[i]):
+        i += 1
+    if i >= len(lines):
+        return ""
+    first = lines[i].strip()
+    block = next(((o, c) for o, c in BLOCKS if first.startswith(o)), None)
+    if block:
+        body = first[len(block[0]):]
+        while block[1] not in body and i + 1 < len(lines) and len(out) < 6:
+            out.append(body)
+            i += 1
+            body = lines[i]
+        out.append(body.split(block[1])[0])
+    else:
+        while i < len(lines) and LINE_C.match(lines[i]) and len(out) < 6:
+            out.append(LINE_C.match(lines[i]).group(1))
+            i += 1
+    text = re.sub(r"\s+", " ", " ".join(x.strip().lstrip("*").strip() for x in out)).strip()
+    if len(text) < 9 or text.lower().startswith(("copyright", "license", "spdx", "eslint", "@")):
+        return ""
+    sentence = re.split(r"(?<=[.!?])\s", text)[0]
+    return sentence if len(sentence) <= 160 else sentence[:157].rsplit(" ", 1)[0] + "…"
 
 
 def describe(root, f):
@@ -303,15 +402,7 @@ def describe(root, f):
             text = fh.read(65536)
     except OSError:
         return "", []
-    summary = ""
-    for line in text.splitlines()[:15]:
-        m = COMMENT.match(line)
-        if m and len(m.group(1)) > 8 and not m.group(1).startswith(("!", "eslint", "-*-", "@")):
-            summary = m.group(1)[:110]
-            break
-        if f.endswith(".md") and line.startswith("#"):
-            summary = line.lstrip("# ")[:110]
-            break
+    summary = lead_comment(text, f.endswith(".md"))
     seen = []
     for name in SYMBOL.findall(text) + EXPORTED.findall(text):
         if name not in seen and not name.startswith("_"):
@@ -344,6 +435,9 @@ def plan_groups(files):
             split(prefix + "/" + d if prefix else d, sub[d], depth + 1)
 
     split("", files, 0)
+    tiny = [g for g in groups if len(groups[g]) < 3]
+    if len(tiny) > 1:  # one-file parts are noise; fold them into a single part
+        groups["misc"] = sorted(f for g in tiny for f in groups.pop(g))
     return groups
 
 
@@ -515,25 +609,171 @@ def doc_parts_for(root, hits):
     return out[:3]
 
 
-def analyze(prompt, files):
+# ----------------------------------------------------------------------- memory
+def load_memory(root):
+    out = []
+    try:
+        with open(os.path.join(root, MEM_FILE)) as fh:
+            for line in fh:
+                try:
+                    e = json.loads(line)
+                    if e.get("type") in ("alias", "decision"):
+                        out.append(e)
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return out
+
+
+def save_memory(root, mem):
+    mem = sorted(mem, key=lambda e: e.get("ts", 0))[-MEM_MAX:]
+    path = os.path.join(root, MEM_FILE)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w") as fh:
+        for e in mem:
+            fh.write(json.dumps(e, ensure_ascii=False, sort_keys=True) + "\n")
+    os.replace(path + ".tmp", path)
+
+
+def split_memory(mem, files):
+    """(live, stale). Stale = points only at code that no longer exists. Stale
+    entries are never injected; they are deleted only by `memory --prune`, so a
+    branch switch cannot silently destroy memory."""
+    fileset = set(files)
+    lows = [f.lower() for f in files]
+    live, stale = [], []
+    for e in mem:
+        if e["type"] == "alias":
+            ok = any(t in fileset or any(tok in l for tok in tokens(t) for l in lows)
+                     for t in e.get("targets", []))
+        else:
+            ok = not e.get("files") or any(f in fileset for f in e["files"])
+        (live if ok else stale).append(e)
+    return live, stale
+
+
+def recall(prompt, hits, decisions):
+    """Decisions whose terms overlap the prompt (prefix match absorbs suffixes:
+    'performansı' ~ 'performans'). Short prompts need 1 shared term, others 2."""
+    q = tokens(prompt)
+    need = 1 if len(q) <= 4 else 2
+    scored = []
+    for d in decisions:
+        n = sum(1 for dt in d.get("terms", []) if len(dt) >= 4 and any(
+            len(t) >= 4 and (t.startswith(dt) or dt.startswith(t)) for t in q))
+        n += sum(1 for f in d.get("files", []) if f in hits)
+        if n >= need:
+            scored.append((-n, -d.get("ts", 0), d))
+    return [d for _, _, d in sorted(scored, key=lambda x: x[:2])[:MEM_INJECT]]
+
+
+def mem_id(text):
+    return hashlib.sha1(text.encode()).hexdigest()[:6]
+
+
+def cmd_remember(root, text, terms=None):
+    text = " ".join(text.split())
+    if not text:
+        print("usage: harness remember \"<decision>\" [--for term1,term2]", file=sys.stderr)
+        return 2
+    files = list_files(root)
+    fileset = set(files)
+    named = [m for m in re.findall(r"[\w./-]+\.\w{1,6}\b", text) if m in fileset]
+    entry = {"id": mem_id(text.lower()), "type": "decision", "text": text, "files": named,
+             "terms": sorted(tokens(text + " " + " ".join(terms or []))), "ts": int(time.time())}
+    mem = [e for e in load_memory(root) if e.get("id") != entry["id"]]
+    save_memory(root, mem + [entry])
+    print("remembered [%s] %s" % (entry["id"], text))
+    return 0
+
+
+def cmd_alias(root, key, targets):
+    key = fold(key)
+    if len(key) < 3 or not targets:
+        print("usage: harness alias <term (3+ chars)> <code-name-or-path>...", file=sys.stderr)
+        return 2
+    mem = load_memory(root)
+    old = next((e for e in mem if e["type"] == "alias" and e["key"] == key), None)
+    merged = sorted(set((old or {}).get("targets", [])) | set(targets))
+    entry = {"id": mem_id("alias:" + key), "type": "alias", "key": key, "targets": merged,
+             "ts": int(time.time())}
+    save_memory(root, [e for e in mem if e is not old] + [entry])
+    live, _ = split_memory([entry], list_files(root))
+    print("alias [%s] %s → %s%s" % (entry["id"], key, ", ".join(merged),
+                                    "" if live else "  (warning: matches no file in this project)"))
+    return 0
+
+
+def cmd_memory(root, prune=False):
+    mem = load_memory(root)
+    live, stale = split_memory(mem, list_files(root))
+    if prune:
+        if stale:
+            save_memory(root, live)
+        print("pruned %d stale, %d kept" % (len(stale), len(live)))
+        return 0
+    for e in mem:
+        mark = "stale " if e in stale else ""
+        if e["type"] == "alias":
+            print("[%s] %salias    %s → %s" % (e["id"], mark, e["key"], ", ".join(e["targets"])))
+        else:
+            print("[%s] %sdecision %s" % (e["id"], mark, e["text"]))
+    print("%d entries, %d stale%s — %s" % (len(mem), len(stale),
+                                          " (run `harness memory --prune`)" if stale else "", MEM_FILE))
+    return 0
+
+
+def cmd_forget(root, ident):
+    mem = load_memory(root)
+    keep = [e for e in mem if e.get("id") != ident]
+    if len(keep) == len(mem):
+        print("no entry with id %s" % ident, file=sys.stderr)
+        return 1
+    save_memory(root, keep)
+    print("forgot %s" % ident)
+    return 0
+
+
+def analyze(prompt, files, mem=()):
     """Single source of truth for the per-prompt verdict."""
     if not prompt.strip() or prompt.lstrip().startswith(("/", "!", "#")) or ACK.match(prompt):
-        return {"verdict": "skip", "hits": [], "reasons": [], "score": 0}
-    hits = relevant(prompt, files)
+        return {"verdict": "skip", "hits": [], "reasons": [], "score": 0, "recall": [],
+                "ungrounded": False}
+    live, _ = split_memory(list(mem), files) if mem else ([], [])
+    hits = relevant(prompt, files, [e for e in live if e["type"] == "alias"])
     score, reasons = ambiguity(prompt, hits)
-    return {"verdict": "clarify" if score >= 3 else "pass", "hits": hits,
-            "reasons": reasons, "score": score}
+    recalled = recall(prompt, hits, [e for e in live if e["type"] == "decision"])
+    verdict = "clarify" if score >= 3 else "pass"
+    if verdict == "clarify" and recalled:
+        verdict = "recall"  # a recorded decision may already answer the question
+    return {"verdict": verdict, "hits": hits, "reasons": reasons, "score": score,
+            "recall": recalled, "ungrounded": not hits and not ANCHOR.search(prompt)}
 
 
-def injection(a):
+def injection(a, doc_parts=()):
     parts = []
     if a["hits"]:
         parts.append("relevant (by path): " + ", ".join(a["hits"]))
+    if doc_parts:
+        parts.append("docs: " + ", ".join("%s/%s" % (DOCS_DIR, d) for d in doc_parts))
+    if a["recall"]:
+        parts.append("decisions on record: " + " | ".join(clip(d["text"], 160) for d in a["recall"]))
+    if a["verdict"] == "recall":
+        parts.append("This request alone is ambiguous (%s). If a decision above settles it, say "
+                     "which one you applied and proceed; otherwise ask the user in their language."
+                     % "; ".join(a["reasons"][:2]))
     if a["verdict"] == "clarify":
         parts.append(
             "CLARIFY FIRST (%s): do not edit yet. Check the conversation so far and the files "
             "above; if they do not settle the target, scope and done-criterion, ask the user in their language (AskUserQuestion "
-            "if available, max 3 questions with project-derived options)." % "; ".join(a["reasons"]))
+            "if available, max 3 questions with project-derived options). When they answer, record the lasting "
+            "decision only (not this turn's instructions): `harness remember \"<decision>\"`." % "; ".join(a["reasons"]))
+    elif a.get("ungrounded"):
+        parts.append(
+            "No file path matches this request's wording. After you locate the code, run "
+            "`harness alias <user's term> <file path>` (one per term, before you answer) so the "
+            "next request finds it without a search.")
     return parts
 
 
@@ -593,11 +833,48 @@ def cmd_prompt(ev):
         if bits:
             parts.append("project delta since last turn — " + "; ".join(bits))
 
-    a = analyze(prompt, files)
+    a = analyze(prompt, files, load_memory(root))
+    parts += injection(a, doc_parts_for(root, a["hits"]))
+
+    save(sp, {"fp": fp, "snap": snap, "turn": 0})
+    prune_state()
+    dl = docs_line(root, files)
+    emit("SessionStart", PROTOCOL + "\n\n" + build_map(root, files) + ("\n" + dl if dl else ""))
+
+
+def cmd_prompt(ev):
+    prompt = ev.get("prompt") or ""
+    if os.environ.get("HARNESS_OFF") or not prompt.strip():
+        return
+    if prompt.lstrip().startswith(("/", "!", "#")) or ACK.match(prompt):
+        return  # commands and confirmations cost nothing
+    root = ev.get("cwd") or os.getcwd()
+    sp = state_path(root, ev.get("session_id"))
+    st = load(sp)
+    files = list_files(root)
+    fp, snap = fingerprint(root, files)
+    parts = []
+
+    if not st:  # hook installed mid-session: SessionStart never ran
+        parts.append(PROTOCOL + "\n\n" + build_map(root, files))
+    elif st.get("fp") != fp:
+        old = st.get("snap", {})
+        added = [f for f in snap if f not in old]
+        gone = [f for f in old if f not in snap]
+        changed = [f for f in snap if f in old and old[f] != snap[f]]
+        bits = []
+        for label, group in (("new", added), ("changed", changed), ("removed", gone)):
+            if group:
+                more = " +%d" % (len(group) - 5) if len(group) > 5 else ""
+                bits.append("%s: %s%s" % (label, ", ".join(group[:5]), more))
+        if bits:
+            parts.append("project delta since last turn — " + "; ".join(bits))
+
+    a = analyze(prompt, files, load_memory(root))
     parts += injection(a)
     dparts = doc_parts_for(root, a["hits"])
     if dparts:
-        parts.insert(len(parts) - (1 if a["verdict"] == "clarify" else 0),
+        parts.insert(1 if a["hits"] and parts and parts[-len(injection(a))].startswith("relevant") else len(parts),
                      "docs: " + ", ".join("%s/%s" % (DOCS_DIR, d) for d in dparts))
 
     save(sp, {"fp": fp, "snap": snap, "turn": st.get("turn", 0) + 1})
@@ -628,9 +905,10 @@ def cmd_sync(root):
 
 def cmd_check(prompt, root):
     files = list_files(root)
-    a = analyze(prompt, files)
+    a = analyze(prompt, files, load_memory(root))
     text = "\n".join(injection(a))
     label = {"clarify": "CLARIFY — harness araya girer / interrupts",
+             "recall": "RECALL — kayıtlı karar eklenir, soru koşullu / recorded decision injected",
              "pass": "PASS — doğrudan çalışır / proceeds",
              "skip": "SKIP — komut ya da onay / command or ack"}[a["verdict"]]
     print("verdict : " + label)
@@ -638,6 +916,8 @@ def cmd_check(prompt, root):
         print("reasons : " + "; ".join(a["reasons"]))
     if a["hits"]:
         print("relevant: " + ", ".join(a["hits"]))
+    for d in a["recall"]:
+        print("memory  : [%s] %s" % (d["id"], d["text"]))
     print("cost    : ~%d tokens injected" % est_tokens(text))
     return 0 if a["verdict"] != "clarify" else 1
 
@@ -653,11 +933,16 @@ def cmd_prove(cases_path):
           % (spec["project"], len(files), est_tokens(map_text)))
     failed = 0
     total_tokens = 0
+    now = int(time.time())
+    memory = [dict(e, id=mem_id(json.dumps(e, sort_keys=True)), ts=now,
+                   terms=sorted(tokens(e.get("text", ""))) if e["type"] == "decision" else [])
+              for e in spec.get("memory", [])]
     for c in spec["cases"]:
-        a = analyze(c["prompt"], files)
+        a = analyze(c["prompt"], files, memory if c.get("with_memory") else ())
         cost = est_tokens("\n".join(injection(a)))
         total_tokens += cost
-        ok = a["verdict"] == c["expect"] and all(f in a["hits"] for f in c.get("expect_files", []))
+        ok = a["verdict"] == c["expect"] and all(f in a["hits"] for f in c.get("expect_files", [])) \
+            and not any(f in a["hits"] for f in c.get("reject_files", []))
         failed += 0 if ok else 1
         print("%s [%s] %s" % ("✓" if ok else "✗", c["kind"], c["prompt"]))
         print("    harness: %-7s expected: %-7s ~%d tok%s" % (
@@ -665,6 +950,8 @@ def cmd_prove(cases_path):
             ("  → " + ", ".join(a["hits"][:3])) if a["hits"] else ""))
         if a["reasons"] and a["verdict"] == "clarify":
             print("    why    : " + "; ".join(a["reasons"]))
+        for d in a["recall"]:
+            print("    memory : " + d["text"])
         print("    note   : " + c["note"])
     n = len(spec["cases"])
     print("\n%d/%d cases behave as expected — avg ~%d tokens per prompt" % (
@@ -684,6 +971,19 @@ def main():
         elif cmd == "docs":
             args = [a for a in sys.argv[2:] if not a.startswith("--")]
             return cmd_docs(os.path.abspath(args[0] if args else os.getcwd()), check="--check" in sys.argv)
+        elif cmd == "remember":
+            args, terms = sys.argv[2:], None
+            if "--for" in args:
+                i = args.index("--for")
+                terms = args[i + 1].split(",") if i + 1 < len(args) else None
+                args = args[:i] + args[i + 2:]
+            return cmd_remember(os.getcwd(), " ".join(args), terms)
+        elif cmd == "alias":
+            return cmd_alias(os.getcwd(), sys.argv[2] if len(sys.argv) > 2 else "", sys.argv[3:])
+        elif cmd == "memory":
+            return cmd_memory(os.getcwd(), prune="--prune" in sys.argv)
+        elif cmd == "forget":
+            return cmd_forget(os.getcwd(), sys.argv[2] if len(sys.argv) > 2 else "")
         elif cmd == "check":
             return cmd_check(" ".join(sys.argv[2:]), os.getcwd())
         elif cmd == "prove":
@@ -693,7 +993,7 @@ def main():
             root = os.path.abspath(sys.argv[2] if len(sys.argv) > 2 else os.getcwd())
             print(build_map(root, list_files(root)))
         else:
-            print("usage: harness [docs [dir] [--check]|check <prompt>|prove [cases.json]|map [dir]|sync [dir]|session|prompt]", file=sys.stderr)
+            print("usage: harness [remember "<decision>"|alias <term> <name>...|memory [--prune]|forget <id>|docs [dir] [--check]|check <prompt>|prove [cases.json]|map [dir]|sync [dir]|session|prompt]", file=sys.stderr)
             return 2
     except Exception as e:  # a harness must never block the user's prompt
         print("harness-worker: %s" % e, file=sys.stderr)

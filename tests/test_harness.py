@@ -148,6 +148,72 @@ class HarnessTest(unittest.TestCase):
         out = self.prompt("invoice hesaplamasında KDV oranını yüzde yirmiye çıkar lütfen")
         self.assertIn("docs: docs/harness/overview.md", out)
 
+    def cli(self, fn, *args, **kw):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            fn(self.root, *args, **kw)
+        return buf.getvalue()
+
+    def test_alias_makes_foreign_term_find_code(self):
+        run(h.cmd_session, self.ev)
+        p = "faturadaki yuvarlama sorununu kuruş hassasiyetinde düzelt"
+        self.assertIn("CLARIFY", self.prompt(p))
+        self.cli(h.cmd_alias, "Fatura", ["invoice"])
+        out = self.prompt(p)
+        self.assertIn("src/billing/invoice.py", out)
+        self.assertNotIn("CLARIFY", out)
+
+    def test_phrase_alias_and_ungrounded_nudge(self):
+        run(h.cmd_session, self.ev)
+        p = "Hızlı aç penceresinde en çok kullanılan kayıtlar yukarıda çıksın"
+        self.assertIn("harness alias", self.prompt(p))
+        self.cli(h.cmd_alias, "hızlı aç", ["src/auth/login_service.py"])
+        out = self.prompt(p)
+        self.assertIn("src/auth/login_service.py", out)
+        self.assertNotIn("harness alias", out)
+
+    def test_short_word_does_not_match_inside_another(self):
+        run(h.cmd_session, self.ev)
+        self.assertNotIn("package.json", self.prompt("son eklenen kayıtlar listenin en üstünde görünsün istiyorum"))
+
+    def test_decision_is_recalled_instead_of_asking_again(self):
+        run(h.cmd_session, self.ev)
+        self.assertIn("CLARIFY", self.prompt("performansı iyileştir"))
+        self.cli(h.cmd_remember, "Performans = invoice üretiminin p95 süresi, hedef 200 ms")
+        out = self.prompt("performansı iyileştir")
+        self.assertIn("decisions on record: Performans = invoice", out)
+        self.assertNotIn("CLARIFY FIRST", out)
+        self.assertNotIn("decisions on record", self.prompt(
+            "src/auth/login_service.py içindeki validate_token fonksiyonuna süre kontrolü ekle"))
+
+    def test_stale_memory_not_injected_and_pruned_only_on_request(self):
+        run(h.cmd_session, self.ev)
+        self.cli(h.cmd_remember, "Kupon indirimi src/billing/invoice.py içinde hesaplanır")
+        self.assertIn("decisions on record", self.prompt("kupon indirimi yanlış"))
+        os.remove(os.path.join(self.root, "src/billing/invoice.py"))
+        self.assertNotIn("decisions on record", self.prompt("kupon indirimi yanlış"))
+        self.assertEqual(len(h.load_memory(self.root)), 1)  # still on disk
+        self.assertIn("1 stale", self.cli(h.cmd_memory))
+        self.assertIn("pruned 1 stale", self.cli(h.cmd_memory, prune=True))
+        self.assertEqual(h.load_memory(self.root), [])
+
+    def test_memory_dedupes_merges_and_forgets(self):
+        self.cli(h.cmd_remember, "Testler vitest ile yazılır")
+        self.cli(h.cmd_remember, "Testler  vitest ile yazılır")
+        self.cli(h.cmd_alias, "fatura", ["invoice"])
+        self.cli(h.cmd_alias, "fatura", ["billing"])
+        mem = h.load_memory(self.root)
+        self.assertEqual(len(mem), 2)
+        alias = [e for e in mem if e["type"] == "alias"][0]
+        self.assertEqual(alias["targets"], ["billing", "invoice"])
+        self.cli(h.cmd_forget, alias["id"])
+        self.assertEqual(len(h.load_memory(self.root)), 1)
+
+    def test_memory_file_does_not_pollute_index_or_delta(self):
+        run(h.cmd_session, self.ev)
+        self.cli(h.cmd_remember, "Testler vitest ile yazılır")
+        self.assertNotIn("delta", self.prompt("README.md dosyasına kurulum adımlarını anlatan bir bölüm ekle"))
+
     def test_example_cases_all_hold(self):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(h.cmd_prove(os.path.join(HERE, "..", "examples", "cases.json")), 0)
