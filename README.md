@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.svg" width="128" alt="harness-worker logo"></p>
+
 # harness-worker
 
 Claude Code'a (ve AGENTS.md okuyan her araca) yazılan her prompt'u, modele ulaşmadan önce
