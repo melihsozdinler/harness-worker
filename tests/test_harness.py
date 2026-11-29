@@ -1,0 +1,157 @@
+import importlib.util
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+os.environ["HARNESS_STATE_DIR"] = tempfile.mkdtemp()
+spec = importlib.util.spec_from_file_location("harness", os.path.join(HERE, "..", "bin", "harness.py"))
+h = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(h)
+
+
+def run(fn, ev):
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        fn(ev)
+    out = buf.getvalue().strip()
+    return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else ""
+
+
+class HarnessTest(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        for rel in ("src/auth/login_service.py", "src/billing/invoice.py", "package.json", "README.md"):
+            p = os.path.join(self.root, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as fh:
+                fh.write('{"scripts":{"test":"x"}}' if rel == "package.json" else "x")
+        self.ev = {"cwd": self.root, "session_id": "s-" + os.path.basename(self.root)}
+
+    def prompt(self, text):
+        return run(h.cmd_prompt, dict(self.ev, prompt=text))
+
+    def test_session_emits_protocol_and_map_within_budget(self):
+        out = run(h.cmd_session, self.ev)
+        self.assertIn("PROTOCOL", out)
+        self.assertIn("stack: node", out)
+        self.assertLess(len(out), len(h.PROTOCOL) + h.MAP_BUDGET + 10)
+
+    def test_ambiguous_turkish_prompt_triggers_clarify(self):
+        run(h.cmd_session, self.ev)
+        self.assertIn("CLARIFY FIRST", self.prompt("bunu düzelt"))
+
+    def test_ambiguous_english_prompt_triggers_clarify(self):
+        run(h.cmd_session, self.ev)
+        self.assertIn("CLARIFY FIRST", self.prompt("make it better"))
+
+    def test_specific_prompt_is_not_interrupted(self):
+        run(h.cmd_session, self.ev)
+        out = self.prompt("src/auth/login_service.py içindeki validate_token fonksiyonuna süre kontrolü ekle")
+        self.assertNotIn("CLARIFY", out)
+
+    def test_relevant_files_found_from_prompt_words(self):
+        run(h.cmd_session, self.ev)
+        self.assertIn("src/billing/invoice.py", self.prompt("invoice hesaplamasında KDV oranını yüzde yirmiye çıkar lütfen"))
+
+    def test_ack_and_slash_cost_nothing(self):
+        run(h.cmd_session, self.ev)
+        for p in ("evet", "ok", "devam et", "evet devam et", "yes, go ahead", "/help", "2"):
+            self.assertEqual(self.prompt(p), "")
+
+    def test_delta_reported_once(self):
+        run(h.cmd_session, self.ev)
+        with open(os.path.join(self.root, "src/new_module.py"), "w") as fh:
+            fh.write("y")
+        specific = "README.md dosyasına kurulum adımlarını anlatan bir bölüm ekle"
+        self.assertIn("new: src/new_module.py", self.prompt(specific))
+        self.assertNotIn("delta", self.prompt(specific))
+
+    def test_map_sent_when_session_hook_missed(self):
+        self.assertIn("PROJECT MAP", self.prompt("README.md dosyasına kurulum adımlarını anlatan bir bölüm ekle"))
+
+    def test_sync_is_idempotent(self):
+        with redirect_stdout(io.StringIO()):
+            h.cmd_sync(self.root)
+            h.cmd_sync(self.root)
+        with open(os.path.join(self.root, "AGENTS.md")) as fh:
+            body = fh.read()
+        self.assertEqual(body.count("harness-worker:start"), 1)
+
+    def big_repo(self):
+        for mod, n in (("api", 55), ("core", 12), ("web/pages", 30), ("web/widgets", 30)):
+            os.makedirs(os.path.join(self.root, mod), exist_ok=True)
+            for i in range(n):
+                with open(os.path.join(self.root, mod, "f%02d.py" % i), "w") as fh:
+                    fh.write("# handles thing number %d\ndef handler_%d():\n    pass\n" % (i, i))
+
+    def docs(self, **kw):
+        with redirect_stdout(io.StringIO()):
+            return h.cmd_docs(self.root, **kw)
+
+    def test_small_repo_gets_single_part(self):
+        self.assertEqual(self.docs(check=True), 1)
+        self.docs()
+        names = sorted(os.listdir(os.path.join(self.root, h.DOCS_DIR)))
+        self.assertEqual(names, [".manifest.json", "INDEX.md", "overview.md"])
+        self.assertEqual(self.docs(check=True), 0)
+
+    def test_large_repo_is_split_and_parts_stay_in_budget(self):
+        self.big_repo()
+        self.docs()
+        ddir = os.path.join(self.root, h.DOCS_DIR)
+        names = set(os.listdir(ddir))
+        self.assertTrue({"api-1.md", "api-2.md", "core.md", "web-pages.md", "web-widgets.md"} <= names)
+        for n in names - {".manifest.json", "INDEX.md"}:
+            with open(os.path.join(ddir, n)) as fh:
+                self.assertLess(len(fh.read()), h.PART_BUDGET + 600)
+        with open(os.path.join(ddir, "core.md")) as fh:
+            self.assertIn("`handler_3`", fh.read())
+
+    def test_only_stale_parts_rewritten_and_notes_survive(self):
+        self.big_repo()
+        self.docs()
+        ddir = os.path.join(self.root, h.DOCS_DIR)
+        with open(os.path.join(ddir, "core.md"), "a") as fh:
+            fh.write("\nKEEP-ME: core must stay dependency free\n")
+        before = os.path.getmtime(os.path.join(ddir, "web-pages.md"))
+        with open(os.path.join(self.root, "core", "added.py"), "w") as fh:
+            fh.write("def brand_new():\n    pass\n")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            h.cmd_docs(self.root)
+        self.assertIn("wrote core", buf.getvalue())
+        self.assertNotIn("wrote web/pages", buf.getvalue())
+        self.assertEqual(before, os.path.getmtime(os.path.join(ddir, "web-pages.md")))
+        with open(os.path.join(ddir, "core.md")) as fh:
+            body = fh.read()
+        self.assertIn("KEEP-ME", body)
+        self.assertIn("brand_new", body)
+
+    def test_missing_readme_created_existing_never_overwritten(self):
+        self.docs()
+        with open(os.path.join(self.root, "README.md")) as fh:
+            self.assertEqual(fh.read(), "x")
+        os.remove(os.path.join(self.root, "README.md"))
+        self.docs()
+        with open(os.path.join(self.root, "README.md")) as fh:
+            self.assertIn("INDEX.md", fh.read())
+
+    def test_hook_reports_gap_then_points_to_parts(self):
+        self.assertIn("undocumented or stale", run(h.cmd_session, self.ev))
+        self.docs()
+        self.assertIn("docs/harness/INDEX.md", run(h.cmd_session, self.ev))
+        out = self.prompt("invoice hesaplamasında KDV oranını yüzde yirmiye çıkar lütfen")
+        self.assertIn("docs: docs/harness/overview.md", out)
+
+    def test_example_cases_all_hold(self):
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(h.cmd_prove(os.path.join(HERE, "..", "examples", "cases.json")), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

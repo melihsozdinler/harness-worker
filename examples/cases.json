@@ -1,0 +1,187 @@
+{
+ "project": "shop-api",
+ "cases": [
+  {
+   "kind": "YANLIŞ",
+   "prompt": "bunu düzelt",
+   "expect": "clarify",
+   "note": "Hedef yok, hata yok. Harness olmadan model tahmin edip rastgele dosya düzenler."
+  },
+  {
+   "kind": "DOĞRU ",
+   "prompt": "src/auth/token.util.ts içindeki verifyToken süresi dolmuş token'da 500 dönüyor, 401 dönmeli",
+   "expect": "pass",
+   "note": "Dosya + sembol + beklenen sonuç var. Araya girilmez, ek token harcanmaz."
+  },
+  {
+   "kind": "YANLIŞ",
+   "prompt": "performansı iyileştir",
+   "expect": "clarify",
+   "note": "Neyin performansı, hangi ölçüt? Proje bunu çözemez; soru sorulmalı."
+  },
+  {
+   "kind": "DOĞRU ",
+   "prompt": "fatura oluştururken KDV hesaplaması yuvarlama hatası veriyor, invoice ve tax tarafına bakıp kuruş hassasiyetinde düzelt",
+   "expect": "pass",
+   "expect_files": [
+    "src/billing/invoice.service.ts",
+    "src/billing/tax.calculator.ts"
+   ],
+   "note": "Dosya adı verilmedi ama harness projeden ilgili dosyaları buldu: soru sormak yerine bağlam ekler."
+  },
+  {
+   "kind": "YANLIŞ",
+   "prompt": "make it better",
+   "expect": "clarify",
+   "note": "İngilizce de aynı davranış: belirsiz hedef → önce netleştir (soru kullanıcının dilinde)."
+  },
+  {
+   "kind": "DOĞRU ",
+   "prompt": "add rate limiting to the login endpoint: max 5 attempts per minute per IP, return 429",
+   "expect": "pass",
+   "expect_files": [
+    "src/auth/login.service.ts"
+   ],
+   "note": "Net kapsam ve kabul kriteri; login dosyaları otomatik eşleşti."
+  },
+  {
+   "kind": "YANLIŞ",
+   "prompt": "şunu da ekle aynısından",
+   "expect": "clarify",
+   "note": "Tamamen işaret zamiri. Önceki bağlam compaction'da kaybolmuş olabilir; teyit şart."
+  },
+  {
+   "kind": "DOĞRU ",
+   "prompt": "sipariş iptal edilince müşteriye email gönder, order controller'daki cancel akışına bağla",
+   "expect": "pass",
+   "expect_files": [
+    "src/orders/order.controller.ts",
+    "src/notifications/email.sender.ts"
+   ],
+   "note": "İki modülü kesen iş: harness her iki tarafı da gösterir, mevcut email.sender yeniden kullanılır."
+  },
+  {
+   "kind": "ATLA  ",
+   "prompt": "evet devam et",
+   "expect": "skip",
+   "note": "Birleşik onay: kısa diye yanlış alarm verilmemeli. (Bu örnek ilk sürümde gerçek bir hatayı yakaladı.)"
+  },
+  {
+   "kind": "ATLA  ",
+   "prompt": "tamam",
+   "expect": "skip",
+   "note": "Onay: sıfır token, sıfır kesinti."
+  },
+  {
+   "kind": "YANLIŞ",
+   "prompt": "hata var bak",
+   "expect": "clarify",
+   "note": "Hangi hata, nerede, nasıl tekrarlanır? Üç kelimeyle iş tarif edilmez."
+  },
+  {
+   "kind": "YANLIŞ",
+   "prompt": "refactor the code",
+   "expect": "clarify",
+   "note": "Kapsamı olmayan refactor: 17 dosyanın hangisi, hangi amaçla?"
+  },
+  {
+   "kind": "YANLIŞ",
+   "prompt": "add caching",
+   "expect": "clarify",
+   "note": "Neye, nerede, hangi geçerlilik süresiyle? Proje bunu söylemiyor."
+  },
+  {
+   "kind": "YANLIŞ",
+   "prompt": "şu endpoint'i hızlandır",
+   "expect": "clarify",
+   "note": "'Şu' bir hedef değildir; hangi endpoint ve hedef süre ne?"
+  },
+  {
+   "kind": "YANLIŞ",
+   "prompt": "ödeme kısmında bir şeyler ters gidiyor",
+   "expect": "clarify",
+   "note": "Belirti yok. Ayrıca 'ödeme' kodda 'payment' olarak geçtiği için dosya da eşleşmez (diller arası eşleşme yok)."
+  },
+  {
+   "kind": "YANLIŞ",
+   "prompt": "Sistemi genel olarak daha iyi hale getirmek istiyorum, her şey daha hızlı ve daha temiz olsun, kullanıcılar da memnun kalsın",
+   "expect": "clarify",
+   "note": "Uzun olması net olduğu anlamına gelmez: ne dosya, ne sembol, ne ölçüt var."
+  },
+  {
+   "kind": "YANLIŞ",
+   "prompt": "aynı şeyi billing için de yap",
+   "expect": "clarify",
+   "note": "Harness konuşma geçmişini görmez; talimat modele 'önce konuşmaya bak, oradan anlaşılıyorsa devam et' der."
+  },
+  {
+   "kind": "DOĞRU ",
+   "prompt": "order.repository.ts içine findByCustomerId(customerId) metodu ekle, sonuçları createdAt'e göre azalan sırala",
+   "expect": "pass",
+   "note": "Dosya, imza ve sıralama kuralı belli."
+  },
+  {
+   "kind": "DOĞRU ",
+   "prompt": "sms sender'da Türkiye numaraları için +90 öneki eksikse ekle ve testini yaz",
+   "expect": "pass",
+   "expect_files": [
+    "src/notifications/sms.sender.ts"
+   ],
+   "note": "Tek kelimelik ipucu ('sms sender') dosyayı bulmaya yetti."
+  },
+  {
+   "kind": "DOĞRU ",
+   "prompt": "cart service'e kupon kodu desteği ekle: yüzde ve sabit tutar, toplam negatif olamaz",
+   "expect": "pass",
+   "expect_files": [
+    "src/orders/cart.service.ts"
+   ],
+   "note": "Kapsam ve kural (toplam negatif olamaz) verilmiş."
+  },
+  {
+   "kind": "DOĞRU ",
+   "prompt": "write unit tests for tax calculator covering 0%, 1%, 10% and 20% VAT rates",
+   "expect": "pass",
+   "expect_files": [
+    "src/billing/tax.calculator.ts"
+   ],
+   "note": "Test kapsamı sayılarla tanımlı."
+  },
+  {
+   "kind": "DOĞRU ",
+   "prompt": "payment gateway timeout'u 10 saniyeden 30 saniyeye çıkar",
+   "expect": "pass",
+   "expect_files": [
+    "src/billing/payment.gateway.ts"
+   ],
+   "note": "Kısa ama eksiksiz: hedef, eski değer, yeni değer."
+  },
+  {
+   "kind": "DOĞRU ",
+   "prompt": "fix the bug where users get logged out after 5 minutes of inactivity; they should stay signed in for 24 hours",
+   "expect": "pass",
+   "note": "Dosya eşleşmedi ve 'fix' belirsiz bir fiil, ama ölçüt (5 dk → 24 saat) net olduğu için kesilmez."
+  },
+  {
+   "kind": "SINIR ",
+   "prompt": "login çalışmıyor",
+   "expect": "pass",
+   "expect_files": [
+    "src/auth/login.service.ts"
+   ],
+   "note": "Belirti eksik ama hedef projeden bulunuyor: harness kesmez, dosyaları verir; sormak gerekip gerekmediğine model protokole göre karar verir."
+  },
+  {
+   "kind": "ATLA  ",
+   "prompt": "/code-review",
+   "expect": "skip",
+   "note": "Slash komutları harness'tan geçmez."
+  },
+  {
+   "kind": "ATLA  ",
+   "prompt": "teşekkürler, süper",
+   "expect": "skip",
+   "note": "Sohbet mesajı: sıfır token."
+  }
+ ]
+}

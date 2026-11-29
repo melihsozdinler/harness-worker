@@ -1,0 +1,4 @@
+#!/bin/sh
+# Resolve symlinks so `ln -s .../bin/harness ~/.local/bin/harness` works.
+SELF="$0"; while [ -L "$SELF" ]; do L=$(readlink "$SELF"); case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
+exec python3 "$(cd "$(dirname "$SELF")" && pwd)/harness.py" "$@"
