@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""harness-worker: prompt-level harness for Claude Code (and any AGENTS.md-aware tool).
+"""harness-worker: prompt-level harness for Claude Code, Cursor, Kiro (and any AGENTS.md-aware tool).
 
 Runs entirely locally (zero model tokens) and injects only what the model needs:
   session  -> compact project map, once per session (re-emitted after compaction)
   prompt   -> per-prompt: files relevant to the prompt, project delta since the
               last turn, and a clarify-first directive when the prompt is ambiguous
   sync     -> writes the same protocol + map into AGENTS.md for other tools
+  install  -> registers the hooks with a tool: claude | cursor | kiro (uninstall removes them)
   map      -> prints the project map (debugging)
   docs     -> finds documentation gaps and fills them: one part per module, large
               modules split further, only stale parts rewritten (--check = report only)
@@ -1074,9 +1075,44 @@ def read_event():
         return {}
 
 
+HOST = "claude"           # which tool is calling the hook: claude | cursor | kiro
+KIRO_OUT = 2900           # Kiro moves hook output above 3000 chars into a file
+
+
+def host_event(ev):
+    """Map another tool's hook event onto the fields the hooks read (cwd, session_id, prompt)."""
+    if HOST == "cursor":
+        roots = ev.get("workspace_roots") or []
+        ev.setdefault("cwd", (roots[0] if roots else "") or os.environ.get("CURSOR_PROJECT_DIR") or os.getcwd())
+        ev.setdefault("session_id", ev.get("conversation_id"))
+    elif HOST == "kiro":
+        if not ev.get("prompt"):
+            ev["prompt"] = os.environ.get("USER_PROMPT", "")
+    return ev
+
+
 def emit(event, text):
-    if text:
+    if not text:
+        return
+    if HOST == "kiro":      # stdout of a successful hook is added to the agent context
+        print(text)
+    elif HOST == "cursor":  # only sessionStart can add context; beforeSubmitPrompt can only block
+        if event == "SessionStart":
+            print(json.dumps({"additional_context": text}))
+    else:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}))
+
+
+def emit_block(msg):
+    """Stop the prompt before it reaches the model. Returns the process exit code."""
+    if HOST == "kiro":      # non-zero exit blocks the prompt, stderr carries the reason
+        print(msg, file=sys.stderr)
+        return 2
+    if HOST == "cursor":
+        print(json.dumps({"continue": False, "user_message": msg}, ensure_ascii=False))
+    else:
+        print(json.dumps({"decision": "block", "reason": msg}, ensure_ascii=False))
+    return 0
 
 
 def cmd_session(ev):
@@ -1091,15 +1127,18 @@ def cmd_session(ev):
     prune_state()
     if cfg["impact"]:
         build_deps(root, files)  # warm the import index so prompts stay fast
-    lines = [PROTOCOL, "", build_map(root, files)]
+    extra = []
     dl = docs_line(root, files, cfg["autodocs"])
     if dl:
-        lines.append(dl)
+        extra.append(dl)
     if cfg["handoff"] and not old and ev.get("source", "startup") in ("startup", "clear"):
         ho = handoff_line(root)
         if ho:
-            lines.append(ho)
-    emit("SessionStart", "\n".join(lines))
+            extra.append(ho)
+    pmap = build_map(root, files)
+    if HOST == "kiro":  # keep the whole message under Kiro's inline limit; the map gives way
+        pmap = clip(pmap, max(400, KIRO_OUT - len(PROTOCOL) - sum(len(x) + 1 for x in extra) - 2))
+    emit("SessionStart", "\n".join([PROTOCOL, "", pmap] + extra))
 
 
 def cmd_prompt(ev):
@@ -1136,9 +1175,7 @@ def cmd_prompt(ev):
         a["verdict"] = "pass"  # the user insisted; do not second-guess
     if a["verdict"] == "clarify" and cfg["strict"]:
         log_event(root, "blocked", 0, a, prompt)
-        print(json.dumps({"decision": "block", "reason": block_message(prompt, a, files)},
-                         ensure_ascii=False))
-        return
+        return emit_block(block_message(prompt, a, files))
     parts += injection(a, doc_parts_for(root, a["hits"]),
                        impact_line(root, files, a["hits"]) if cfg["impact"] else "")
 
@@ -1149,7 +1186,8 @@ def cmd_prompt(ev):
         text = "[harness-worker] " + text
     budget = PROMPT_BUDGET + (len(PROTOCOL) + MAP_BUDGET if not st else 0)
     text = clip(text, budget)
-    log_event(root, a["verdict"], est_tokens(text) if st else est_tokens("\n".join(parts[1:])), a, prompt)
+    tok = 0 if HOST == "cursor" else est_tokens(text) if st else est_tokens("\n".join(parts[1:]))
+    log_event(root, a["verdict"], tok, a, prompt)
     emit("UserPromptSubmit", text)
 
 
@@ -1174,6 +1212,88 @@ def cmd_stop(ev):
              {"ts": int(time.time()), "touched": touched, "last": st.get("last", "")})
     if os.path.exists(manifest_path(root)) and doc_gaps(root, files)["stale"]:
         cmd_docs(root, quiet=True)  # only for projects that already opted into generated docs
+
+
+HOSTS = ("claude", "cursor", "kiro")
+HOOK_CMDS = (("session", 10), ("prompt", 10), ("stop", 15))
+SCRIPT = os.path.abspath(__file__)
+
+
+def hook_command(sub, host):
+    return 'python3 "%s" %s%s' % (SCRIPT, sub, "" if host == "claude" else " --host " + host)
+
+
+def read_json_file(path):
+    """Existing config as a dict; {} when absent. Raises on a file we cannot safely rewrite."""
+    if not os.path.exists(path):
+        return {}
+    with open(path) as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise ValueError("%s is not a JSON object" % path)
+    return data
+
+
+def write_json_file(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+
+
+def cmd_install(host, base, remove=False):
+    """Register the three hooks with a tool, in `base` (a project, or the home directory).
+    Only entries pointing at this script are replaced or removed; everything else is kept."""
+    if host not in HOSTS:
+        print("usage: harness install|uninstall <%s> [dir] [--global]" % "|".join(HOSTS), file=sys.stderr)
+        return 2
+    mine = lambda h: SCRIPT in str(h.get("command", ""))
+    if host == "kiro":
+        path = os.path.join(base, ".kiro", "hooks", "harness-worker.json")
+        if remove:
+            if os.path.exists(path):
+                os.remove(path)
+        else:
+            names = {"session": "SessionStart", "prompt": "UserPromptSubmit", "stop": "Stop"}
+            write_json_file(path, {"version": "v1", "hooks": [
+                {"name": "harness-worker-" + sub, "trigger": names[sub], "timeout": t,
+                 "action": {"type": "command", "command": hook_command(sub, host)}}
+                for sub, t in HOOK_CMDS]})
+    else:
+        if host == "cursor":
+            path = os.path.join(base, ".cursor", "hooks.json")
+            names = {"session": "sessionStart", "prompt": "beforeSubmitPrompt", "stop": "stop"}
+        else:
+            path = os.path.join(base, ".claude", "settings.json")
+            names = {"session": "SessionStart", "prompt": "UserPromptSubmit", "stop": "Stop"}
+        try:
+            data = read_json_file(path)
+        except ValueError as e:
+            print("harness: %s — fix or remove it first, nothing was changed" % e, file=sys.stderr)
+            return 1
+        if remove and not data:
+            print("nothing to remove in " + path)
+            return 0
+        if host == "cursor" and "version" not in data:
+            data = dict({"version": 1}, **data)
+        hooks = data.setdefault("hooks", {})
+        for sub, t in HOOK_CMDS:
+            cur = hooks.get(names[sub]) or []
+            if host == "cursor":
+                cur = [h for h in cur if not mine(h)]
+                if not remove:
+                    cur.append({"command": hook_command(sub, host), "timeout": t})
+            else:
+                cur = [g for g in cur if not any(mine(h) for h in g.get("hooks", []))]
+                if not remove:
+                    cur.append({"hooks": [{"type": "command", "command": hook_command(sub, host), "timeout": t}]})
+            if cur:
+                hooks[names[sub]] = cur
+            else:
+                hooks.pop(names[sub], None)
+        write_json_file(path, data)
+    print("%s %s" % ("removed harness-worker hooks from" if remove else "installed harness-worker hooks in", path))
+    return 0
 
 
 def cmd_sync(root):
@@ -1256,14 +1376,24 @@ def cmd_prove(cases_path):
 
 
 def main():
+    global HOST
+    if "--host" in sys.argv:
+        i = sys.argv.index("--host")
+        HOST = sys.argv[i + 1] if i + 1 < len(sys.argv) and sys.argv[i + 1] in HOSTS else "claude"
+        del sys.argv[i:i + 2]
     cmd = sys.argv[1] if len(sys.argv) > 1 else "map"
     try:
         if cmd == "session":
-            cmd_session(read_event())
+            cmd_session(host_event(read_event()))
         elif cmd == "prompt":
-            cmd_prompt(read_event())
+            return cmd_prompt(host_event(read_event())) or 0
         elif cmd == "stop":
-            cmd_stop(read_event())
+            cmd_stop(host_event(read_event()))
+        elif cmd in ("install", "uninstall"):
+            args = [a for a in sys.argv[2:] if not a.startswith("--")]
+            base = os.path.expanduser("~") if "--global" in sys.argv else os.path.abspath(
+                args[1] if len(args) > 1 else os.getcwd())
+            return cmd_install(args[0] if args else "", base, remove=cmd == "uninstall")
         elif cmd == "stats":
             return cmd_stats(os.getcwd())
         elif cmd == "config":
@@ -1298,8 +1428,9 @@ def main():
             print("usage: harness <command>\n"
                   "  check <prompt> | prove [cases.json] | map [dir] | stats | config [key value]\n"
                   "  docs [dir] [--check] | sync [dir]\n"
+                  "  install|uninstall <claude|cursor|kiro> [dir] [--global]\n"
                   "  remember \"<decision>\" [--for a,b] | alias <term> <name>... | memory [--prune] | forget <id>\n"
-                  "  session | prompt | stop   (hook entry points, read the event from stdin)",
+                  "  session | prompt | stop [--host claude|cursor|kiro]   (hook entry points, event on stdin)",
                   file=sys.stderr)
             return 2
     except Exception as e:  # a harness must never block the user's prompt

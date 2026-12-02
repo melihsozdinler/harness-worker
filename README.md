@@ -2,8 +2,9 @@
 
 # harness-worker
 
-Claude Code'a (ve AGENTS.md okuyan her araca) yazılan her prompt'u, modele ulaşmadan önce
-yerelde değerlendiren bir harness aracı.
+Claude Code, Kiro ve Cursor gibi kod geliştirme araçlarına yazılan her prompt'u, modele
+ulaşmadan önce yerelde değerlendiren bir harness aracı. Araç başına neyin çalıştığı
+[Kurulum](#kurulum) bölümündeki tabloda.
 
 - **Belirsizse araya girer:** hedef, kapsam ya da kabul kriteri yoksa modele "önce sor" talimatı
   eklenir; soru kullanıcının yazdığı dilde sorulur.
@@ -17,16 +18,58 @@ yerelde değerlendiren bir harness aracı.
 
 ## Kurulum
 
-```sh
-# Claude Code — tek oturum için dene
-claude --plugin-dir /path/to/harness-worker
+Aynı çekirdek üç araca bağlanır; hangisini kullanıyorsanız onun satırını proje klasöründe çalıştırın:
 
-# CLI olarak (isteğe bağlı)
+```sh
+# önce CLI'ı yola ekleyin (isteğe bağlı; yoksa /path/to/harness-worker/bin/harness yazın)
 ln -s /path/to/harness-worker/bin/harness ~/.local/bin/harness
+
+harness install claude     # .claude/settings.json içine hook'ları ekler
+harness install cursor     # .cursor/hooks.json içine hook'ları ekler
+harness install kiro       # .kiro/hooks/harness-worker.json dosyasını yazar
+
+harness install cursor --global   # proje yerine ev dizinine (~/.cursor, ~/.kiro, ~/.claude)
+harness uninstall cursor          # yalnızca harness'ın eklediği satırları kaldırır
 ```
 
-Kalıcı kurulum için `hooks/hooks.json` içeriğini `~/.claude/settings.json` içindeki `hooks`
-alanına, `${CLAUDE_PLUGIN_ROOT}` yerine bu klasörün tam yolunu yazarak ekleyin.
+`install` var olan ayar dosyasını bozmaz: başka hook'lar ve ayarlar yerinde kalır, komut ikinci
+kez çalıştırılırsa kayıt çoğalmaz, bozuk bir JSON dosyasına dokunmaz. Yazılan komutlar bu klasörün
+tam yolunu içerir; dosyayı repoya commit ederseniz yol başka makinede geçersiz olur (ekipçe
+kullanılacaksa herkes kendi makinesinde `install` çalıştırmalı ya da `--global` kullanmalı).
+
+Claude Code'da kurmadan denemek için: `claude --plugin-dir /path/to/harness-worker`.
+
+### Hangi araçta ne çalışır
+
+| Özellik | Claude Code | Kiro | Cursor |
+|---|---|---|---|
+| Oturum başında protokol + proje haritası | var | var (3000 karakter sınırına göre kısaltılır) | var |
+| Her prompt'ta ilgili dosyalar, etki alanı, hafıza, delta | var | var | **yok** |
+| Belirsiz istekte "önce sor" yönergesi | var | var | yalnızca oturum başındaki protokol üzerinden |
+| Sıkı mod (istek modele gitmeden durdurulur) | var | var | var |
+| Tur sonu: devir notu, doküman yenileme | var | var | var |
+
+> **Not — Cursor:** Cursor'ın `beforeSubmitPrompt` hook'u isteği yalnızca durdurabilir, modele
+> bağlam ekleyemez. Bu yüzden Cursor'da prompt başına ilgili dosya listesi gönderilemez; harita
+> ve protokol oturum başında bir kez verilir. Belirsiz istekleri gerçekten yakalamak için
+> Cursor'da sıkı modu açmanız önerilir: `harness config strict true`.
+> Cursor, "Third-Party Imports" ayarı açıkken (varsayılan) `.claude/settings.json` içindeki
+> hook'ları da çalıştırır; aynı projede hem `install claude` hem `install cursor` varsa
+> Cursor içinde harness iki kez çalışır. Cursor için yalnızca `install cursor` kullanın ya da
+> o ayarı kapatın.
+
+> **Not — Kiro:** Kiro hook çıktısı 3000 karakteri aşarsa dosyaya taşır; harness oturum
+> mesajını bu sınırın altında tutmak için haritayı kısaltır. Prompt metni `USER_PROMPT` ortam
+> değişkeninden okunur. Sıkı modda istek, sıfırdan farklı çıkış koduyla durdurulur.
+
+> **Not — doğrulama durumu:** Claude Code entegrasyonu gerçek oturumlarda denendi. Cursor ve
+> Kiro adaptörleri bu araçların yayımlanmış hook belgelerine göre yazıldı ve olay girdileri
+> taklit edilerek test edildi; araçların kendi içinde henüz denenmedi. Kiro belgeleri
+> `UserPromptSubmit` ve `Stop` olaylarının stdin alanlarını tanımlamıyor; harness bu alanlar
+> yoksa çalışma dizinini ve `USER_PROMPT` değişkenini kullanır.
+
+Hook'u olmayan araçlar (Codex vb.) için `harness sync` protokolü ve haritayı `AGENTS.md`
+içine yazar; bu durağan bir kopyadır, prompt başına değerlendirme yapmaz.
 
 ## Komutlar
 
@@ -42,8 +85,9 @@ alanına, `${CLAUDE_PLUGIN_ROOT}` yerine bu klasörün tam yolunu yazarak ekleyi
 | `harness config [anahtar değer]` | Proje ayarlarını gösterir ya da değiştirir |
 | `harness prove` | `examples/cases.json` içindeki doğru/yanlış örnekleri çalıştırır |
 | `harness map [dizin]` | Modele gönderilen proje haritasını gösterir |
-| `harness sync [dizin]` | Protokol + haritayı `AGENTS.md` içine yazar (Codex, Cursor vb. için) |
-| `harness session` / `prompt` / `stop` | Hook giriş noktaları (stdin'den olay JSON'u okur) |
+| `harness install <claude\|cursor\|kiro> [dizin] [--global]` | Hook'ları ilgili aracın ayar dosyasına ekler; `uninstall` geri alır |
+| `harness sync [dizin]` | Protokol + haritayı `AGENTS.md` içine yazar (hook'u olmayan araçlar için) |
+| `harness session` / `prompt` / `stop` `[--host claude\|cursor\|kiro]` | Hook giriş noktaları (stdin'den olay JSON'u okur) |
 
 `HARNESS_OFF=1` hook'ları geçici olarak kapatır.
 

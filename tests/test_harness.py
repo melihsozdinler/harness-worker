@@ -22,6 +22,11 @@ def run(fn, ev):
     return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else ""
 
 
+def jload(path):
+    with open(path) as fh:
+        return json.load(fh)
+
+
 class HarnessTest(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp()
@@ -301,6 +306,96 @@ class HarnessTest(unittest.TestCase):
         self.assertIn("3 prompts evaluated", out)
         self.assertIn("clarify", out)
         self.assertIn("odeme×2", out)
+
+    def as_host(self, host, fn, ev):
+        """Run a hook the way `--host <host>` does; returns (stdout, stderr, exit code)."""
+        out, err = io.StringIO(), io.StringIO()
+        h.HOST, old_err = host, sys.stderr
+        sys.stderr = err
+        try:
+            with redirect_stdout(out):
+                code = fn(h.host_event(dict(ev)))
+        finally:
+            h.HOST, sys.stderr = "claude", old_err
+        return out.getvalue().strip(), err.getvalue(), code or 0
+
+    def test_cursor_gets_map_at_session_start_and_blocks_only_in_strict_mode(self):
+        ev = {"conversation_id": "c-" + os.path.basename(self.root), "workspace_roots": [self.root]}
+        out, _, _ = self.as_host("cursor", h.cmd_session, ev)
+        ctx = json.loads(out)["additional_context"]
+        self.assertIn("PROTOCOL", ctx)
+        self.assertIn("src/", ctx)
+        # Cursor's beforeSubmitPrompt cannot add context: stay silent instead of printing unknown JSON
+        self.assertEqual(self.as_host("cursor", h.cmd_prompt, dict(ev, prompt="bunu düzelt"))[0], "")
+        self.cli(h.cmd_config, ["strict", "on"])
+        out, _, code = self.as_host("cursor", h.cmd_prompt, dict(ev, prompt="bunu düzelt"))
+        self.assertEqual(code, 0)
+        self.assertIs(json.loads(out)["continue"], False)
+        self.assertIn("istek gönderilmedi", json.loads(out)["user_message"])
+
+    def test_kiro_gets_plain_text_under_its_limit_and_blocks_by_exit_code(self):
+        for i in range(300):  # a project large enough to fill the map budget
+            p = os.path.join(self.root, "pkg%02d" % (i % 30), "module_with_a_long_name_%d.py" % i)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            open(p, "w").close()
+        out, _, _ = self.as_host("kiro", h.cmd_session, self.ev)
+        self.assertTrue(out.startswith("[harness-worker] PROTOCOL"))
+        self.assertLessEqual(len(out), 3000)
+        os.environ["USER_PROMPT"] = "bunu düzelt"  # Kiro passes the prompt in the environment
+        try:
+            out, _, code = self.as_host("kiro", h.cmd_prompt, self.ev)
+            self.assertIn("CLARIFY", out)
+            self.assertEqual(code, 0)
+            self.cli(h.cmd_config, ["strict", "on"])
+            out, err, code = self.as_host("kiro", h.cmd_prompt, self.ev)
+            self.assertEqual((out, code), ("", 2))
+            self.assertIn("istek gönderilmedi", err)
+        finally:
+            del os.environ["USER_PROMPT"]
+
+    def test_install_keeps_foreign_hooks_is_idempotent_and_uninstalls_cleanly(self):
+        cur = os.path.join(self.root, ".cursor", "hooks.json")
+        os.makedirs(os.path.dirname(cur))
+        with open(cur, "w") as fh:
+            json.dump({"version": 1, "hooks": {"stop": [{"command": "./mine.sh"}]}}, fh)
+        for _ in range(2):
+            self.cli(lambda root: h.cmd_install("cursor", root))
+        data = jload(cur)
+        self.assertEqual(len(data["hooks"]["stop"]), 2)
+        self.assertEqual(data["hooks"]["stop"][0], {"command": "./mine.sh"})
+        self.assertIn("prompt --host cursor", data["hooks"]["beforeSubmitPrompt"][0]["command"])
+        self.cli(lambda root: h.cmd_install("cursor", root, remove=True))
+        self.assertEqual(jload(cur)["hooks"], {"stop": [{"command": "./mine.sh"}]})
+
+        self.cli(lambda root: h.cmd_install("kiro", root))
+        kiro = jload(os.path.join(self.root, ".kiro", "hooks", "harness-worker.json"))
+        self.assertEqual([x["trigger"] for x in kiro["hooks"]], ["SessionStart", "UserPromptSubmit", "Stop"])
+
+        cl = os.path.join(self.root, ".claude", "settings.json")
+        os.makedirs(os.path.dirname(cl))
+        with open(cl, "w") as fh:
+            json.dump({"permissions": {"allow": ["Bash(ls:*)"]}}, fh)
+        for _ in range(2):
+            self.cli(lambda root: h.cmd_install("claude", root))
+        data = jload(cl)
+        self.assertEqual(data["permissions"], {"allow": ["Bash(ls:*)"]})
+        self.assertEqual(len(data["hooks"]["UserPromptSubmit"]), 1)
+        self.assertNotIn("--host", data["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"])
+
+    def test_install_refuses_to_rewrite_a_broken_config(self):
+        cur = os.path.join(self.root, ".cursor", "hooks.json")
+        os.makedirs(os.path.dirname(cur))
+        with open(cur, "w") as fh:
+            fh.write("{ not json")
+        old, sys.stderr = sys.stderr, io.StringIO()
+        try:
+            code = h.cmd_install("cursor", self.root)
+        finally:
+            sys.stderr = old
+        self.assertEqual(code, 1)
+        with open(cur) as fh:
+            self.assertEqual(fh.read(), "{ not json")
+
 
     def test_example_cases_all_hold(self):
         with redirect_stdout(io.StringIO()):
