@@ -1,0 +1,14 @@
+{
+  "name": "harness-worker",
+  "description": "harness-worker: a local, zero-model-token prompt harness for coding agents.",
+  "owner": {
+    "name": "Melih Sözdinler"
+  },
+  "plugins": [
+    {
+      "name": "harness-worker",
+      "source": "./",
+      "description": "Prompt-level harness: clarifies ambiguous requests in the user's language and grounds every prompt in a token-budgeted map of the open project."
+    }
+  ]
+}

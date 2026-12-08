@@ -18,7 +18,22 @@ ulaşmadan önce yerelde değerlendiren bir harness aracı. Araç başına neyin
 
 ## Kurulum
 
-Aynı çekirdek üç araca bağlanır; hangisini kullanıyorsanız onun satırını proje klasöründe çalıştırın:
+### Claude Code: tek komutla
+
+Claude Code içinde (2.1.275 ve sonrası):
+
+```
+/plugin install harness-worker --marketplace melihsozdinler/harness-worker
+```
+
+Daha eski sürümlerde iki adım: `/plugin marketplace add melihsozdinler/harness-worker`, ardından
+`/plugin install harness-worker@harness-worker`. Gereken tek şey `python3` (3.9+); başka bağımlılık
+yok. Güncellemek için `/plugin marketplace update harness-worker`.
+
+### Cursor, Kiro ya da plugin'siz Claude Code
+
+Repoyu klonlayın; aynı çekirdek üç araca bağlanır. Hangisini kullanıyorsanız onun satırını proje
+klasöründe çalıştırın:
 
 ```sh
 # önce CLI'ı yola ekleyin (isteğe bağlı; yoksa /path/to/harness-worker/bin/harness yazın)
