@@ -14,6 +14,10 @@ Runs entirely locally (zero model tokens) and injects only what the model needs:
   memory   -> lists project memory (--prune drops stale entries); forget <id>
   stop     -> after each turn: absorbs the turn's edits, records a handoff for the
               next session, refreshes stale doc parts
+  brief    -> what one role (planner, implementer, reviewer, doc-writer, or your own)
+              needs to know before it starts; lane -> which files a role may edit
+  guard    -> hook on file edits: keeps an agent with a role inside its lane
+  substart -> hook on agent start: adds the role's brief to the new agent's context
   stats    -> local usage report; config -> per-project settings (strict, threshold…)
   check    -> verdict for one prompt against the current project (exit 1 = clarify)
   prove    -> runs the right/wrong example prompts in examples/cases.json
@@ -826,6 +830,256 @@ def cmd_config(root, args):
     return 0
 
 
+# -------------------------------------------------------------------- roles
+# A role is a lane (which files it may edit) plus a brief recipe (what it needs to know).
+# `paths: []` = read-only. Agents without a known role (the main agent included) are not limited.
+BUILTIN_ROLES = {
+    "planner": {"paths": [], "brief": "planner"},
+    "implementer": {"paths": ["**"], "brief": "implementer"},
+    "reviewer": {"paths": [], "brief": "reviewer"},
+    "doc-writer": {"paths": ["docs/**", "**/*.md"], "brief": "doc-writer"},
+}
+BRIEF_BUDGET = 1600       # chars for one role brief (~400 tokens)
+AGENT_TOOLS = ("Agent", "Task")
+
+
+def custom_roles(root):
+    raw = load(os.path.join(root, ".harness", "config.json")).get("roles")
+    return {k: v for k, v in raw.items() if isinstance(v, dict)} if isinstance(raw, dict) else {}
+
+
+def roles(root):
+    out = {k: dict(v) for k, v in BUILTIN_ROLES.items()}
+    for name, r in custom_roles(root).items():
+        base = out.get(name, {"paths": [], "brief": "implementer"})
+        paths = r.get("paths", base["paths"])
+        brief = r.get("brief", base["brief"])
+        out[name] = {"paths": [str(x) for x in paths] if isinstance(paths, list) else base["paths"],
+                     "brief": brief if brief in BUILTIN_ROLES else "implementer"}
+    return out
+
+
+def role_of(agent):
+    """`harness-worker:reviewer` (plugin agent) and `harness-reviewer` (Kiro) -> `reviewer`."""
+    name = (agent or "").split(":")[-1].strip().lower()
+    return name[len("harness-"):] if name.startswith("harness-") else name
+
+
+@functools.lru_cache(maxsize=256)
+def glob_re(pat):
+    pat = pat.strip().lstrip("./")
+    if pat.endswith("/"):
+        pat += "**"
+    out, i = [], 0
+    while i < len(pat):
+        if pat.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pat.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif pat[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pat[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(pat[i]))
+            i += 1
+    # a plain directory name owns everything under it
+    tail = "" if any(c in pat for c in "*?") else "(?:/.*)?"
+    return re.compile("^" + "".join(out) + tail + "$")
+
+
+def in_lane(paths, rel):
+    return any(glob_re(p).match(rel) for p in paths)
+
+
+def lane_text(paths):
+    return ", ".join(paths) if paths else "read-only (no edits)"
+
+
+def changed_files(root, files):
+    """Files with uncommitted changes; without git, what the last turns touched."""
+    out = []
+    for line in sh(["git", "status", "--porcelain"], root).splitlines():
+        f = line[3:].split(" -> ")[-1].strip().strip('"')
+        if f and not f.endswith("/") and f in files:
+            out.append(f)
+    if not out:
+        out = [f for f in load(root_key(root) + "-handoff.json").get("touched", []) if f in files]
+    return out
+
+
+def build_brief(root, role, task):
+    """What one role needs before it starts, computed locally: the subagent starts
+    with no context, so this replaces its first round of exploration."""
+    r = roles(root)[role]
+    files = list_files(root)
+    cfg = config(root)
+    mem = load_memory(root)
+    live, _ = split_memory(mem, files) if mem else ([], [])
+    hits = relevant(task, files, [e for e in live if e["type"] == "alias"]) if task.strip() else []
+    decisions = [e for e in live if e["type"] == "decision"]
+    lines = ["[harness brief] role: %s — may edit: %s" % (
+        role, "any project file" if r["paths"] == ["**"] else lane_text(r["paths"]))]
+    kind = r["brief"]
+    if kind == "planner":
+        lines.append(clip(build_map(root, files), 800))
+    if kind == "reviewer":
+        changed = changed_files(root, files)
+        hits = (changed + [h for h in hits if h not in changed])[:8]
+        lines.append("changed (uncommitted): " + (", ".join(changed[:8]) + (
+            " +%d" % (len(changed) - 8) if len(changed) > 8 else "") if changed else "nothing yet"))
+        if cfg["impact"]:
+            for f in [c for c in changed if c.endswith(CODE_EXT) and not is_test(c)][:4]:
+                il = impact_line(root, files, [f])
+                if il:
+                    lines.append(il.replace("impact: ", "check: ", 1))
+        lines.append("read each change with `git diff -- <file>`; report findings, do not fix them")
+    elif kind == "doc-writer":
+        gaps = doc_gaps(root, files)
+        if gaps["stale"]:
+            lines.append("undocumented or stale modules: " + ", ".join(gaps["stale"][:8]))
+        if gaps["readme"]:
+            lines.append("no README at the project root")
+        if gaps["parts"]:
+            lines.append("generated parts: %s/INDEX.md (%d) — `harness docs` rewrites the generated "
+                         "block; write your own text under each part's Notes" % (DOCS_DIR, gaps["parts"]))
+        elif not gaps["stale"]:
+            lines.append("no generated docs yet — `harness docs` creates them in parts")
+    if hits and kind != "reviewer":
+        lines.append("relevant (by path): " + ", ".join(hits))
+    parts = doc_parts_for(root, hits)
+    if parts:
+        lines.append("docs: " + ", ".join("%s/%s" % (DOCS_DIR, d) for d in parts))
+    if kind == "implementer" and cfg["impact"]:
+        il = impact_line(root, files, hits)
+        if il:
+            lines.append(il)
+    rec = recall(task, hits, decisions)
+    if rec:
+        lines.append("decisions on record: " + " | ".join(short(d["text"], 160) for d in rec))
+    if kind == "implementer" and r["paths"] != ["**"]:
+        lines.append("a needed change outside your lane is not yours: report it back instead of editing")
+    return clip("\n".join(lines), BRIEF_BUDGET)
+
+
+def cmd_brief(root, role, task):
+    role = role_of(role)
+    if role not in roles(root):
+        print("usage: harness brief <%s> \"<task>\"" % "|".join(sorted(roles(root))), file=sys.stderr)
+        return 2
+    print(build_brief(root, role, task))
+    return 0
+
+
+def cmd_lane(root, args):
+    """`lane` lists roles; `lane <role> <glob>...` sets what a role may edit;
+    `lane <role> --none` makes it read-only; `lane <role> --clear` drops the override."""
+    path = os.path.join(root, ".harness", "config.json")
+    flags = [a for a in args if a.startswith("--")]
+    args = [a for a in args if not a.startswith("--")]
+    if args:
+        role, globs = role_of(args[0]), args[1:]
+        if not re.match(r"^[a-z0-9][a-z0-9_-]*$", role) or not (globs or flags):
+            print("usage: harness lane [<role> <glob>... | <role> --none | <role> --clear]", file=sys.stderr)
+            return 2
+        cur = load(path)
+        cr = cur.get("roles") if isinstance(cur.get("roles"), dict) else {}
+        if "--clear" in flags:
+            cr.pop(role, None)
+        else:
+            entry = cr.get(role) if isinstance(cr.get(role), dict) else {}
+            entry["paths"] = [] if "--none" in flags else globs
+            cr[role] = entry
+        cur["roles"] = cr
+        if not cr:
+            cur.pop("roles")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        save(path, cur)
+    elif flags:
+        print("usage: harness lane [<role> <glob>... | <role> --none | <role> --clear]", file=sys.stderr)
+        return 2
+    all_roles, custom = roles(root), custom_roles(root)
+    files = list_files(root)
+    owned = {}
+    for name in sorted(all_roles):
+        paths = all_roles[name]["paths"]
+        n = sum(1 for f in files if in_lane(paths, f))
+        print("%-12s %-28s %d file(s)%s" % (name, lane_text(paths), n, "" if name in custom else "  (built-in)"))
+        if name in custom and paths:
+            owned[name] = {f for f in files if in_lane(paths, f)}
+    names = sorted(owned)
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            both = sorted(owned[a] & owned[b])
+            if both:
+                print("overlap     %s / %s: %d file(s), e.g. %s — two agents can edit the same file"
+                      % (a, b, len(both), ", ".join(both[:3])))
+    return 0
+
+
+def briefs_path(root):
+    return root_key(root) + "-briefs.json"
+
+
+def cmd_guard(ev):
+    """PreToolUse. On file edits: an agent with a known role may only edit inside its
+    lane. On an agent launch: note the task, so `substart` can brief the new agent."""
+    if os.environ.get("HARNESS_OFF"):
+        return 0
+    root = ev.get("cwd") or os.getcwd()
+    ti = ev.get("tool_input") or {}
+    if ev.get("tool_name") in AGENT_TOOLS:
+        role = role_of(ti.get("subagent_type") or "")
+        if role in roles(root) and ti.get("prompt"):
+            pending = load(briefs_path(root))
+            key = "%s|%s" % (ev.get("session_id") or "", role)
+            pending[key] = (pending.get(key, []) + [short(ti["prompt"], 600)])[-8:]
+            save(briefs_path(root), pending)
+        return 0
+    role = role_of(ev.get("agent_type") or ev.get("agent_name") or "")
+    if not role:
+        return 0
+    known = roles(root)
+    target = ti.get("file_path") or ti.get("notebook_path") or ti.get("path") or ""
+    if role not in known or not target:
+        return 0
+    rel = os.path.relpath(os.path.join(root, target), root).replace(os.sep, "/")
+    if rel.startswith("../") or in_lane(known[role]["paths"], rel):
+        return 0  # outside the project is the tool's own permission system's business
+    reason = ("harness lane: role '%s' may not edit %s (its lane: %s). Do not work around this; "
+              "report the needed change to the agent that started you."
+              % (role, rel, lane_text(known[role]["paths"])))
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                             "permissionDecision": "deny",
+                                             "permissionDecisionReason": reason}}, ensure_ascii=False))
+    return 0
+
+
+def cmd_substart(ev):
+    """SubagentStart: put the role's brief into the new agent's context, so it needs
+    neither a shell permission nor a first round of exploration."""
+    role = role_of(ev.get("agent_type") or "")
+    root = ev.get("cwd") or os.getcwd()
+    if os.environ.get("HARNESS_OFF") or role not in roles(root):
+        return 0
+    pending = load(briefs_path(root))
+    key = "%s|%s" % (ev.get("session_id") or "", role)
+    queue = pending.get(key, [])
+    task = queue.pop(0) if queue else ""
+    if key in pending:
+        if queue:
+            pending[key] = queue
+        else:
+            del pending[key]
+        save(briefs_path(root), pending)
+    emit("SubagentStart", build_brief(root, role, task))
+    return 0
+
+
 # ------------------------------------------------------------------- impact
 CODE_EXT = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".svelte", ".vue", ".go", ".rs",
             ".kt", ".swift", ".java", ".rb", ".php", ".cs", ".dart")
@@ -1217,6 +1471,40 @@ def cmd_stop(ev):
 HOSTS = ("claude", "cursor", "kiro")
 HOOK_CMDS = (("session", 10), ("prompt", 10), ("stop", 15))
 SCRIPT = os.path.abspath(__file__)
+AGENTS_DIR = os.path.join(os.path.dirname(os.path.dirname(SCRIPT)), "agents")
+GUARD_MATCHER = "Edit|Write|NotebookEdit|Agent|Task"
+ROLE_HOOKS = (("PreToolUse", "guard", GUARD_MATCHER), ("SubagentStart", "substart", None))
+
+
+def role_agents():
+    """The shipped role definitions: {role: (description, tools, prompt)}."""
+    out = {}
+    try:
+        names = sorted(n for n in os.listdir(AGENTS_DIR) if n.endswith(".md"))
+    except OSError:
+        return out
+    for n in names:
+        with open(os.path.join(AGENTS_DIR, n)) as fh:
+            m = re.match(r"---\n(.*?)\n---\n(.*)", fh.read(), re.S)
+        if m:
+            meta = dict(l.split(":", 1) for l in m.group(1).splitlines() if ":" in l)
+            out[n[:-3]] = (meta.get("description", "").strip(), meta.get("tools", ""), m.group(2).strip())
+    return out
+
+
+def kiro_agents(base, remove):
+    """Kiro has no plugin agents: write each role as .kiro/agents/harness-<role>.json."""
+    d = os.path.join(base, ".kiro", "agents")
+    for role, (desc, tools, prompt) in role_agents().items():
+        path = os.path.join(d, "harness-%s.json" % role)
+        if remove:
+            if os.path.exists(path):
+                os.remove(path)
+            continue
+        write_json_file(path, {
+            "name": "harness-" + role, "description": desc,
+            "prompt": prompt.replace("`harness ", "`%s " % CLI),
+            "tools": ["read", "shell"] + (["write"] if "Edit" in tools else [])})
 
 
 def hook_command(sub, host):
@@ -1259,6 +1547,7 @@ def cmd_install(host, base, remove=False):
                 {"name": "harness-worker-" + sub, "trigger": names[sub], "timeout": t,
                  "action": {"type": "command", "command": hook_command(sub, host)}}
                 for sub, t in HOOK_CMDS]})
+        kiro_agents(base, remove)
     else:
         if host == "cursor":
             path = os.path.join(base, ".cursor", "hooks.json")
@@ -1291,6 +1580,16 @@ def cmd_install(host, base, remove=False):
                 hooks[names[sub]] = cur
             else:
                 hooks.pop(names[sub], None)
+        if host == "claude":  # roles: edit guard + brief (the role agents come with the plugin)
+            for event, sub, matcher in ROLE_HOOKS:
+                cur = [g for g in hooks.get(event) or [] if not any(mine(h) for h in g.get("hooks", []))]
+                if not remove:
+                    group = {"hooks": [{"type": "command", "command": hook_command(sub, host), "timeout": 5}]}
+                    cur.append(dict({"matcher": matcher}, **group) if matcher else group)
+                if cur:
+                    hooks[event] = cur
+                else:
+                    hooks.pop(event, None)
         write_json_file(path, data)
     print("%s %s" % ("removed harness-worker hooks from" if remove else "installed harness-worker hooks in", path))
     return 0
@@ -1389,6 +1688,14 @@ def main():
             return cmd_prompt(host_event(read_event())) or 0
         elif cmd == "stop":
             cmd_stop(host_event(read_event()))
+        elif cmd == "guard":
+            return cmd_guard(host_event(read_event()))
+        elif cmd == "substart":
+            return cmd_substart(host_event(read_event()))
+        elif cmd == "brief":
+            return cmd_brief(os.getcwd(), sys.argv[2] if len(sys.argv) > 2 else "", " ".join(sys.argv[3:]))
+        elif cmd == "lane":
+            return cmd_lane(os.getcwd(), sys.argv[2:])
         elif cmd in ("install", "uninstall"):
             args = [a for a in sys.argv[2:] if not a.startswith("--")]
             base = os.path.expanduser("~") if "--global" in sys.argv else os.path.abspath(
@@ -1429,8 +1736,9 @@ def main():
                   "  check <prompt> | prove [cases.json] | map [dir] | stats | config [key value]\n"
                   "  docs [dir] [--check] | sync [dir]\n"
                   "  install|uninstall <claude|cursor|kiro> [dir] [--global]\n"
+                  "  brief <role> \"<task>\" | lane [<role> <glob>... | <role> --none | <role> --clear]\n"
                   "  remember \"<decision>\" [--for a,b] | alias <term> <name>... | memory [--prune] | forget <id>\n"
-                  "  session | prompt | stop [--host claude|cursor|kiro]   (hook entry points, event on stdin)",
+                  "  session | prompt | stop | guard | substart [--host claude|cursor|kiro]   (hook entry points, event on stdin)",
                   file=sys.stderr)
             return 2
     except Exception as e:  # a harness must never block the user's prompt

@@ -63,6 +63,8 @@ Claude Code'da kurmadan denemek için: `claude --plugin-dir /path/to/harness-wor
 | Belirsiz istekte "önce sor" yönergesi | var | var | yalnızca oturum başındaki protokol üzerinden |
 | Sıkı mod (istek modele gitmeden durdurulur) | var | var | var |
 | Tur sonu: devir notu, doküman yenileme | var | var | var |
+| Rol ajanları (planner, implementer, reviewer, doc-writer) | var | var (`.kiro/agents/`) | yok |
+| Rol brifinginin ajana kendiliğinden eklenmesi, şerit koruması | var | yok | yok |
 
 > **Not — Cursor:** Cursor'ın `beforeSubmitPrompt` hook'u isteği yalnızca durdurabilir, modele
 > bağlam ekleyemez. Bu yüzden Cursor'da prompt başına ilgili dosya listesi gönderilemez; harita
@@ -101,8 +103,10 @@ içine yazar; bu durağan bir kopyadır, prompt başına değerlendirme yapmaz.
 | `harness prove` | `examples/cases.json` içindeki doğru/yanlış örnekleri çalıştırır |
 | `harness map [dizin]` | Modele gönderilen proje haritasını gösterir |
 | `harness install <claude\|cursor\|kiro> [dizin] [--global]` | Hook'ları ilgili aracın ayar dosyasına ekler; `uninstall` geri alır |
+| `harness brief <rol> "<görev>"` | Bir rolün işe başlamadan bilmesi gerekenleri yazdırır |
+| `harness lane [<rol> <glob>... \| <rol> --none \| <rol> --clear]` | Rollerin düzenleyebileceği dosyaları listeler ya da ayarlar |
 | `harness sync [dizin]` | Protokol + haritayı `AGENTS.md` içine yazar (hook'u olmayan araçlar için) |
-| `harness session` / `prompt` / `stop` `[--host claude\|cursor\|kiro]` | Hook giriş noktaları (stdin'den olay JSON'u okur) |
+| `harness session` / `prompt` / `stop` / `guard` / `substart` `[--host claude\|cursor\|kiro]` | Hook giriş noktaları (stdin'den olay JSON'u okur) |
 
 `HARNESS_OFF=1` hook'ları geçici olarak kapatır.
 
@@ -147,6 +151,58 @@ Her turun sonunda çalışan hook üç iş yapar:
 - **Devir kaydı tutar:** dokunulan dosyalar ve son istek kaydedilir. Aynı projede açılan yeni
   oturum tek satırla başlar: `previous session (2h ago): changed …; last request: "…"`. Devam
   ettirilen ya da özetlenen oturumda bu satır tekrar eklenmez; 7 günden eski kayıt kullanılmaz.
+
+## Roller: birden fazla ajanla çalışma
+
+Alt ajanlar sıfır bağlamla başlar ve projeyi baştan keşfederken token harcar. Harness her role,
+işe başlarken ihtiyaç duyduğu kadarını yerelde hesaplayıp verir ve hangi dosyalara
+dokunabileceğini sınırlar.
+
+Plugin dört rol ajanıyla gelir:
+
+| Rol | Ne yapar | Düzenleyebildiği dosyalar | Brifinginde ne var |
+|---|---|---|---|
+| `planner` | Değişikliği planlar, kod yazmaz | hiçbiri | proje haritası, ilgili dosyalar, kararlar |
+| `implementer` | Kapsamı belli değişikliği yapar, testleri çalıştırır | tüm proje | ilgili dosyalar, etki alanı, kararlar |
+| `reviewer` | Commit edilmemiş değişiklikleri inceler, düzeltmez | hiçbiri | değişen dosyalar, her biri için bakılacak testler ve bağımlılar |
+| `doc-writer` | README ve doküman notlarını yazar | `docs/**`, `**/*.md` | belgesiz ya da bayat modüller, doküman parçaları |
+
+Kullanım: Claude Code'da "önce planner ile planla, sonra implementer uygulasın, reviewer
+incelesin" demeniz ya da ajanı adıyla çağırmanız yeterli (`@agent-harness-worker:reviewer`).
+
+**Brifing kendiliğinden gelir.** Ana ajan bir rol ajanı başlattığında harness görevi not eder ve
+ajan açılırken brifingi bağlamının başına ekler; ajanın komut çalıştırması ya da izin istemesi
+gerekmez. Brifing en çok ~400 token'dır. Aynı metni elle görmek için:
+
+```
+$ harness brief implementer "invoice toplamındaki yuvarlama hatasını düzelt"
+[harness brief] role: implementer — may edit: any project file
+relevant (by path): tests/invoice.service.test.ts, src/billing/invoice.service.ts
+```
+
+**Şeritler.** Bir rol kendi şeridi dışındaki dosyayı düzenlemeye kalkarsa işlem durdurulur ve
+ajana "bunu seni başlatan ajana bildir" denir. Kendi rollerinizi ve şeritlerinizi
+tanımlayabilirsiniz; rol adı, ajanın adıyla aynı olmalıdır:
+
+```
+$ harness lane frontend "src/web/**"
+$ harness lane backend src/api src/db
+$ harness lane reviewer "tests/**"     # hazır bir rolün şeridini değiştirir
+$ harness lane backend --clear         # tanımı kaldırır
+$ harness lane                         # rolleri, dosya sayılarını ve çakışmaları listeler
+overlap     backend / frontend: 2 file(s), e.g. src/shared/types.ts — two agents can edit the same file
+```
+
+Şeritler `.harness/config.json` içinde saklanır; repoya commit edilirse ekip aynı şeritleri
+kullanır. Rolü olmayan ajanlar ve ana ajan sınırlanmaz.
+
+> **Not:** Şerit koruması düzenleme araçlarını (Edit, Write) denetler; kabuk komutuyla yazılan
+> dosyaları göremez. Salt-okunur rollerde düzenleme aracı zaten yoktur, ama Bash açıktır
+> (testleri ve `git diff` komutunu çalıştırabilmeleri için). Koruma bir güvenlik sınırı değil,
+> ajanların birbirinin işine girmesini önleyen bir çalışma kuralıdır.
+> Brifing ve şerit koruması yalnızca Claude Code'da çalışır. Kiro'da roller `harness install kiro`
+> ile `.kiro/agents/` altına yazılır ve brifingi kendileri `harness brief` ile alır; Cursor için
+> rol desteği yok.
 
 ## Kullanım raporu
 

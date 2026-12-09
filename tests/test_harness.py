@@ -381,6 +381,15 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(data["permissions"], {"allow": ["Bash(ls:*)"]})
         self.assertEqual(len(data["hooks"]["UserPromptSubmit"]), 1)
         self.assertNotIn("--host", data["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"])
+        self.assertEqual(data["hooks"]["PreToolUse"][0]["matcher"], h.GUARD_MATCHER)
+        self.assertIn(" substart", data["hooks"]["SubagentStart"][0]["hooks"][0]["command"])
+        self.cli(lambda root: h.cmd_install("claude", root, remove=True))
+        self.assertEqual(jload(cl), {"permissions": {"allow": ["Bash(ls:*)"]}, "hooks": {}})
+        agent = jload(os.path.join(self.root, ".kiro", "agents", "harness-reviewer.json"))
+        self.assertEqual(agent["tools"], ["read", "shell"])
+        self.assertIn(h.CLI + " brief reviewer", agent["prompt"])
+        self.cli(lambda root: h.cmd_install("kiro", root, remove=True))
+        self.assertFalse(os.path.exists(os.path.join(self.root, ".kiro", "agents", "harness-reviewer.json")))
 
     def test_install_refuses_to_rewrite_a_broken_config(self):
         cur = os.path.join(self.root, ".cursor", "hooks.json")
@@ -396,6 +405,115 @@ class HarnessTest(unittest.TestCase):
         with open(cur) as fh:
             self.assertEqual(fh.read(), "{ not json")
 
+
+    def guard(self, agent, rel):
+        buf = io.StringIO()
+        ev = dict(self.ev, tool_name="Edit", tool_input={"file_path": os.path.join(self.root, rel)})
+        if agent:
+            ev["agent_type"] = agent
+        with redirect_stdout(buf):
+            h.cmd_guard(ev)
+        out = buf.getvalue().strip()
+        return json.loads(out)["hookSpecificOutput"] if out else {}
+
+    def test_guard_keeps_each_role_in_its_lane_and_leaves_the_main_agent_alone(self):
+        code, doc = "src/billing/invoice.py", "docs/guide.md"
+        self.assertEqual(self.guard(None, code), {})                       # main agent
+        self.assertEqual(self.guard("Explore", code), {})                  # an agent with no role
+        self.assertEqual(self.guard("harness-worker:implementer", code), {})
+        denied = self.guard("harness-worker:reviewer", code)
+        self.assertEqual(denied["permissionDecision"], "deny")
+        self.assertIn("read-only", denied["permissionDecisionReason"])
+        self.assertEqual(self.guard("harness-worker:doc-writer", doc), {})
+        self.assertEqual(self.guard("harness-worker:doc-writer", "README.md"), {})
+        self.assertEqual(self.guard("harness-worker:doc-writer", code)["permissionDecision"], "deny")
+        # a file outside the project is not the harness's to judge
+        self.assertEqual(self.guard("harness-worker:reviewer", "../elsewhere/notes.txt"), {})
+
+    def test_custom_lanes_are_enforced_and_overlaps_reported(self):
+        self.cli(h.cmd_lane, ["auth", "src/auth"])
+        self.cli(h.cmd_lane, ["billing", "src/billing/**", "src/auth/login_*.py"])
+        self.assertEqual(self.guard("auth", "src/auth/login_service.py"), {})
+        self.assertEqual(self.guard("auth", "src/billing/invoice.py")["permissionDecision"], "deny")
+        self.assertEqual(self.guard("billing", "src/billing/deep/new_file.py"), {})
+        out = self.cli(h.cmd_lane, [])
+        self.assertIn("overlap     auth / billing: 1 file(s), e.g. src/auth/login_service.py", out)
+        self.cli(h.cmd_lane, ["reviewer", "tests/**"])                     # override a built-in
+        self.assertEqual(self.guard("harness-worker:reviewer", "tests/test_x.py"), {})
+        self.cli(h.cmd_lane, ["reviewer", "--clear"])
+        self.assertEqual(self.guard("harness-worker:reviewer", "tests/test_x.py")["permissionDecision"], "deny")
+        self.cli(h.cmd_lane, ["auth", "--none"])
+        self.assertEqual(self.guard("auth", "src/auth/login_service.py")["permissionDecision"], "deny")
+        # lanes live in the same file as the settings and do not disturb them
+        self.cli(h.cmd_config, ["strict", "on"])
+        self.assertTrue(h.config(self.root)["strict"])
+        self.assertIn("billing", h.roles(self.root))
+
+    def test_brief_gives_each_role_what_it_needs_within_budget(self):
+        with open(os.path.join(self.root, "src/billing/invoice.py"), "w") as fh:
+            fh.write("def total():\n    return 1\n")
+        for rel, body in (("src/orders/checkout.py", "from src.billing.invoice import total\n"),
+                          ("tests/test_invoice.py", "from src.billing.invoice import total\n")):
+            p = os.path.join(self.root, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as fh:
+                fh.write(body)
+        self.cli(h.cmd_remember, "invoice totals are rounded half-even", ["invoice"])
+        task = "fix rounding in the invoice total"
+        impl = h.build_brief(self.root, "implementer", task)
+        self.assertIn("src/billing/invoice.py", impl)
+        self.assertIn("used by src/orders/checkout.py", impl)
+        self.assertIn("rounded half-even", impl)
+        self.assertNotIn("PROJECT MAP", impl)
+        self.assertIn("PROJECT MAP", h.build_brief(self.root, "planner", task))
+        self.assertIn("read-only", h.build_brief(self.root, "reviewer", task))
+        self.assertIn("undocumented or stale", h.build_brief(self.root, "doc-writer", task))
+        self.cli(h.cmd_lane, ["billing", "src/billing/**"])
+        own = h.build_brief(self.root, "billing", task)
+        self.assertIn("may edit: src/billing/**", own)
+        self.assertIn("outside your lane", own)
+        for role in h.roles(self.root):
+            self.assertLessEqual(len(h.build_brief(self.root, role, task)), h.BRIEF_BUDGET)
+        self.assertIn("role: reviewer", self.cli(h.cmd_brief, "harness-worker:reviewer", task))
+
+    def test_reviewer_brief_lists_uncommitted_changes_and_what_to_check(self):
+        import subprocess
+        git = lambda *a: subprocess.run(("git", "-c", "user.name=t", "-c", "user.email=t@t") + a,
+                                        cwd=self.root, capture_output=True)
+        p = os.path.join(self.root, "tests/test_invoice.py")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as fh:
+            fh.write("x")
+        git("init", "-q"), git("add", "-A"), git("commit", "-qm", "init")
+        with open(os.path.join(self.root, "src/billing/invoice.py"), "w") as fh:
+            fh.write("changed")
+        out = h.build_brief(self.root, "reviewer", "review the invoice change")
+        self.assertIn("changed (uncommitted): src/billing/invoice.py", out)
+        self.assertIn("check: invoice.py → tests tests/test_invoice.py", out)
+
+    def test_agent_launch_hands_its_task_to_the_brief_of_the_new_agent(self):
+        launch = lambda kind, task: h.cmd_guard(dict(
+            self.ev, tool_name="Agent", tool_input={"subagent_type": kind, "prompt": task}))
+        launch("harness-worker:implementer", "change the invoice total")
+        launch("harness-worker:implementer", "change the login service")
+        launch("Explore", "look around")
+        start = lambda kind: run(h.cmd_substart, dict(self.ev, agent_type=kind))
+        first, second = start("harness-worker:implementer"), start("harness-worker:implementer")
+        self.assertIn("src/billing/invoice.py", first)       # tasks are matched in launch order
+        self.assertNotIn("login_service", first)
+        self.assertIn("src/auth/login_service.py", second)
+        self.assertIn("role: implementer", start("harness-worker:implementer"))  # no task: still a brief
+        self.assertEqual(start("Explore"), "")               # agents without a role get nothing
+        self.assertEqual(h.load(h.briefs_path(self.root)), {})
+
+    def test_shipped_agents_match_the_built_in_roles(self):
+        agents = h.role_agents()
+        self.assertEqual(sorted(agents), sorted(h.BUILTIN_ROLES))
+        for role, (desc, tools, prompt) in agents.items():
+            self.assertTrue(desc)
+            self.assertIn("harness brief %s" % role, prompt)
+            # a read-only lane and an edit tool would contradict each other
+            self.assertEqual("Edit" in tools, bool(h.BUILTIN_ROLES[role]["paths"]), role)
 
     def test_example_cases_all_hold(self):
         with redirect_stdout(io.StringIO()):

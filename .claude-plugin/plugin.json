@@ -1,6 +1,6 @@
 {
   "name": "harness-worker",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Prompt-level harness: clarifies ambiguous requests in the user's language and grounds every prompt in a token-budgeted map of the open project.",
   "author": {
     "name": "Melih Sözdinler"
